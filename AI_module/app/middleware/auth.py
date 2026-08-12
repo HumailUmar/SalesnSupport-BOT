@@ -1,0 +1,206 @@
+"""JWT auth dependency middleware with role-based permissions."""
+
+from collections.abc import Callable
+import json
+from typing import Any
+
+from fastapi import Depends, HTTPException, status
+from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
+from jose import JWTError
+from loguru import logger
+
+from app.core.security import verify_access_token
+from app.mongo.documents.user import User
+
+security_scheme = HTTPBearer(auto_error=False)
+
+# ── Permissions ──────────────────────────────────────────────────
+
+class Permission:
+    """Permission constants for granular access control."""
+
+    # User management
+    USERS_READ = "users:read"
+    USERS_WRITE = "users:write"
+
+    # Conversations
+    CONVERSATIONS_READ = "conversations:read"
+    CONVERSATIONS_WRITE = "conversations:write"
+
+    # Knowledge base
+    KNOWLEDGE_READ = "knowledge:read"
+    KNOWLEDGE_WRITE = "knowledge:write"
+
+    # Skills
+    SKILLS_READ = "skills:read"
+    SKILLS_WRITE = "skills:write"
+
+    # Agent / AI config
+    AGENTS_READ = "agents:read"
+    AGENTS_WRITE = "agents:write"
+
+    # System settings
+    SETTINGS_READ = "settings:read"
+    SETTINGS_WRITE = "settings:write"
+
+    # Channels
+    CHANNELS_READ = "channels:read"
+    CHANNELS_WRITE = "channels:write"
+
+    # Dashboard & stats
+    DASHBOARD_READ = "dashboard:read"
+
+    # Speech
+    SPEECH_READ = "speech:read"
+    SPEECH_WRITE = "speech:write"
+
+    @classmethod
+    def all(cls) -> list[str]:
+        return [v for k, v in vars(cls).items() if isinstance(v, str) and v.count(":") == 1]
+
+
+# ── Default Role → Permission mapping (fallback) ─────────────────
+
+DEFAULT_ROLE_PERMISSIONS: dict[str, list[str]] = {
+    "admin": Permission.all(),
+    "agent": [
+        Permission.CONVERSATIONS_READ,
+        Permission.CONVERSATIONS_WRITE,
+        Permission.KNOWLEDGE_READ,
+        Permission.SKILLS_READ,
+        Permission.AGENTS_READ,
+        Permission.DASHBOARD_READ,
+        Permission.SPEECH_READ,
+        Permission.SPEECH_WRITE,
+        Permission.CHANNELS_READ,
+    ],
+    "user": [
+        Permission.CONVERSATIONS_READ,
+        Permission.CONVERSATIONS_WRITE,
+        Permission.DASHBOARD_READ,
+    ],
+}
+
+
+async def load_role_permissions() -> dict[str, list[str]]:
+    """Load role-permission mapping from DB settings, falling back to defaults."""
+    from app.mongo.documents.setting import Setting
+
+    try:
+        row = await Setting.find_one(Setting.key == "role_permissions")
+        if row:
+            stored = json.loads(row.value)
+            if isinstance(stored, dict):
+                return {k: v for k, v in stored.items() if isinstance(v, list)}
+    except (json.JSONDecodeError, Exception) as e:
+        logger.warning(f"Failed to load role_permissions from settings: {e}")
+
+    return {k: list(v) for k, v in DEFAULT_ROLE_PERMISSIONS.items()}
+
+
+async def get_user_permissions(user: User, load_from_db: bool = True) -> set[str]:
+    """Get permissions for a user, loading role mapping from DB settings unless disabled."""
+    if load_from_db:
+        role_perms = await load_role_permissions()
+    else:
+        role_perms = {k: list(v) for k, v in DEFAULT_ROLE_PERMISSIONS.items()}
+    return set(role_perms.get(user.role, []))
+
+
+async def user_has_permission(user: User, permission: str, load_from_db: bool = True) -> bool:
+    """Check if a user has a specific permission."""
+    perms = await get_user_permissions(user, load_from_db)
+    return permission in perms
+
+
+async def has_global_scope(user: User) -> bool:
+    """Return True if the user can see all data (has users:read permission)."""
+    return await user_has_permission(user, Permission.USERS_READ)
+
+
+# ── Auth dependencies ────────────────────────────────────────────
+
+async def get_current_user(
+    credentials: HTTPAuthorizationCredentials | None = Depends(security_scheme),
+) -> User:
+    """Get current authenticated user from JWT Bearer token."""
+    if credentials is None:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Not authenticated",
+            headers={"WWW-Authenticate": "Bearer"},
+        )
+
+    token = credentials.credentials
+    try:
+        payload = verify_access_token(token)
+        user_id: str | None = payload.get("sub")
+        if user_id is None:
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail="Invalid token payload",
+            )
+    except JWTError:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Invalid or expired token",
+        )
+
+    user = await User.get(user_id)
+    if user is None:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="User not found",
+        )
+    return user
+
+
+async def get_current_admin(
+    current_user: User = Depends(get_current_user),
+) -> User:
+    """Require admin role (backwards-compatible shortcut)."""
+    if not await user_has_permission(current_user, Permission.SETTINGS_WRITE):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Admin privileges required",
+        )
+    return current_user
+
+
+async def get_current_agent(
+    current_user: User = Depends(get_current_user),
+) -> User:
+    """Require agent or admin role (backwards-compatible shortcut)."""
+    if current_user.role not in ("admin", "agent"):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Agent or admin privileges required",
+        )
+    return current_user
+
+
+def require_permission(permission: str) -> Callable[..., Any]:
+    """Factory: create a FastAPI dependency that requires a specific permission.
+
+    Usage:
+        @router.get("/users")
+        async def list_users(
+            admin: User = Depends(require_permission(Permission.USERS_READ)),
+        ):
+            ...
+    """
+
+    async def _check(
+        current_user: User = Depends(get_current_user),
+    ) -> User:
+        if not await user_has_permission(current_user, permission):
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail=f"Permission '{permission}' required",
+            )
+        return current_user
+
+    # Set docstring for OpenAPI schema
+    _check.__name__ = f"require_{permission.replace(':', '_')}"
+
+    return _check

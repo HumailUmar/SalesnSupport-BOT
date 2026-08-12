@@ -1,0 +1,2039 @@
+"""Workflow orchestration service."""
+
+from __future__ import annotations
+
+import re
+import asyncio
+import logging
+import os
+from copy import deepcopy
+from datetime import datetime, timezone
+from typing import Any
+
+from fastapi import HTTPException, status
+from beanie.operators import In
+import httpx
+
+from app.mongo.documents.skill import Skill
+from app.mongo.documents.setting import Setting
+from app.mongo.documents.user import User
+from app.mongo.documents.workflow import (
+    SkillWorkflowApproval,
+    SkillWorkflow,
+    SkillWorkflowRun,
+    SkillWorkflowStep,
+    SkillWorkflowStepRun,
+    SkillWorkflowTemplate,
+)
+from app.schemas.workflow import (
+    WorkflowApprovalDecisionRequest,
+    WorkflowApprovalResponse,
+    WorkflowGraph,
+    WorkflowGraphEdge,
+    WorkflowCreate,
+    WorkflowResponse,
+    WorkflowRunDetailResponse,
+    WorkflowRunResumeRequest,
+    WorkflowRunResponse,
+    WorkflowStepInput,
+    WorkflowStepResponse,
+    WorkflowStepRunResponse,
+    WorkflowMarketplaceResponse,
+    WorkflowSaveAsTemplateRequest,
+    WorkflowTemplateSummary,
+    WorkflowTemplateVisibilityUpdate,
+    WorkflowUpdate,
+)
+from app.data.patent_workflow_showcase import (
+    resolve_showcase_skill_name,
+    showcase_enabled,
+)
+from app.core.skills_paths import (
+    PATENT_SHOWCASE_REPORT_SKILL,
+    PATENT_SHOWCASE_SEARCH_SKILL,
+    iter_skills_roots,
+    resolve_skills_root,
+)
+from app.core.config import settings
+from app.data.workflow_templates import get_workflow_template, list_workflow_templates
+from app.skill.loader import SkillLoader
+from app.skill.executor import execute_skill
+from app.services.skill_filter import tenant_facing_skill_error
+from app.workspace.automation_context import build_automation_workspace_context
+from app.workspace.context import workspace_execution_scope
+from app.utils.datetime_utils import duration_ms as _duration_ms
+
+_TEMPLATE_RE = re.compile(r"\$\{([^}]+)\}")
+logger = logging.getLogger(__name__)
+
+
+def _tenant_facing_from_trigger(trigger_type: str) -> bool:
+    return (trigger_type or "").strip().lower() == "channel"
+
+
+def _log_background_workflow_task(task: asyncio.Task[Any]) -> None:
+    try:
+        task.result()
+    except asyncio.CancelledError:
+        pass
+    except Exception as exc:
+        logger.exception("Background workflow run failed: %s", exc)
+
+
+async def _run_workflow_in_background(
+    *,
+    run_id: str,
+    workflow_id: str,
+    user_id: str,
+    input_payload: dict,
+    trigger_type: str,
+) -> None:
+    svc = WorkflowService()
+    try:
+        workflow = await svc._get_workflow(workflow_id=workflow_id, user_id=user_id)
+        run = await svc._get_run(run_id=run_id, user_id=user_id)
+        await svc._execute_existing_run(
+            workflow=workflow,
+            run=run,
+            trigger_type=trigger_type,
+            input_payload=input_payload,
+        )
+        await run.save()
+    except Exception as exc:
+        logger.exception(
+            "Workflow background run failed run=%s workflow=%s: %s",
+            run_id,
+            workflow_id,
+            exc,
+        )
+        try:
+            run = await svc._get_run(run_id=run_id, user_id=user_id)
+            run.status = "failed"
+            run.error = str(exc)[:2000]
+            run.finished_at = datetime.now(timezone.utc)
+            await run.save()
+        except Exception:
+            pass
+
+
+async def _execute_skill_for_user(
+    user_id: str,
+    skill: Skill,
+    payload: dict[str, Any],
+    *,
+    timeout_s: int = 0,
+    tenant_facing: bool = False,
+) -> Any:
+    if tenant_facing:
+        blocked = tenant_facing_skill_error(skill)
+        if blocked:
+            return {"error": blocked}
+    ctx = await build_automation_workspace_context(user_id)
+    async with workspace_execution_scope(ctx):
+        if timeout_s > 0:
+            return await asyncio.wait_for(execute_skill(skill, payload), timeout=timeout_s)
+        return await execute_skill(skill, payload)
+
+
+async def _resolve_workflow_skill(
+    *,
+    skill_id: str,
+    skill_name: str,
+    user_id: str,
+    require_enabled: bool = False,
+) -> Skill | None:
+    """Resolve a skill by id or name. Mongo cutover note: this used to take an
+    explicit `db: AsyncSession` "for concurrency safety" -- each concurrent
+    caller (e.g. batch-node execution below) needed its own SQLAlchemy session
+    since sharing one across `asyncio.gather` coroutines isn't safe. Beanie
+    documents have no such session-sharing constraint (every query is
+    independent), so that concern no longer applies and the parameter is
+    simply gone."""
+    skill: Skill | None = None
+    if skill_id:
+        skill = await Skill.find_one(Skill.id == skill_id, Skill.user_id == user_id)
+    elif skill_name:
+        skill = await Skill.find_one(Skill.name == skill_name, Skill.user_id == user_id)
+        if skill is None:
+            from app.services.skill_service import SkillService
+
+            await SkillService().reload_skills(user_id)
+            skill = await Skill.find_one(Skill.name == skill_name, Skill.user_id == user_id)
+    if skill is not None and require_enabled and not skill.enabled:
+        return None
+    return skill
+
+
+def graph_for_template_export(
+    graph_json: dict | None, skill_id_to_name: dict[str, str] | None = None
+) -> dict:
+    """Strip skill_id from skill nodes; keep skill_name for cross-workflow reuse."""
+    graph = deepcopy(graph_json or {})
+    mapping = skill_id_to_name or {}
+    nodes: list[dict[str, Any]] = []
+    for node in graph.get("nodes") or []:
+        item = dict(node)
+        if item.get("type") == "skill":
+            cfg = dict(item.get("config") or {})
+            skill_id = str(cfg.get("skill_id") or "").strip()
+            if skill_id and not str(cfg.get("skill_name") or "").strip():
+                cfg["skill_name"] = mapping.get(skill_id, "")
+            cfg.pop("skill_id", None)
+            item["config"] = cfg
+        nodes.append(item)
+    graph["nodes"] = nodes
+    return graph
+
+
+def _ensure_graph_valid(graph_json: dict | None) -> dict | None:
+    if not graph_json:
+        return graph_json
+    graph = WorkflowGraph.model_validate(graph_json)
+    node_ids = {n.id for n in graph.nodes}
+    for edge in graph.edges:
+        if edge.source not in node_ids or edge.target not in node_ids:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=f"Invalid edge {edge.id}: unknown source/target",
+            )
+    starts = [n for n in graph.nodes if n.type == "start"]
+    ends = [n for n in graph.nodes if n.type == "end"]
+    if not starts:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Graph must contain one start node",
+        )
+    if not ends:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Graph must contain at least one end node",
+        )
+    return graph.model_dump()
+
+
+def _json_safe(value: Any, *, _seen: set[int] | None = None) -> Any:
+    """Deep copy to JSON-serializable data; break circular references."""
+    if _seen is None:
+        _seen = set()
+    if value is None or isinstance(value, (str, int, float, bool)):
+        return value
+    if isinstance(value, datetime):
+        return value.isoformat()
+    oid = id(value)
+    if oid in _seen:
+        return None
+    if isinstance(value, dict):
+        _seen.add(oid)
+        out = {str(k): _json_safe(v, _seen=_seen) for k, v in value.items()}
+        _seen.discard(oid)
+        return out
+    if isinstance(value, (list, tuple)):
+        _seen.add(oid)
+        out = [_json_safe(v, _seen=_seen) for v in value]
+        _seen.discard(oid)
+        return out
+    return str(value)
+
+
+def _snapshot_node_result(result: Any) -> Any:
+    """Isolate merge/end payloads from live ``outputs['nodes']`` dict."""
+    if result is None:
+        return None
+    if isinstance(result, dict):
+        return deepcopy(result)
+    return result
+
+
+def _to_result_dict(result: Any) -> dict:
+    if isinstance(result, dict):
+        return result
+    if isinstance(result, (str, int, float, bool, list)):
+        return {"value": result}
+    return {"value": str(result)}
+
+
+def _resolve_path(path: str, context: dict[str, Any]) -> Any:
+    current: Any = context
+    for key in path.split("."):
+        key = key.strip()
+        if not key:
+            continue
+        if isinstance(current, dict):
+            current = current.get(key)
+        elif isinstance(current, list) and key.lstrip("-").isdigit():
+            # Support list index: nodes.x.results.0.title
+            try:
+                current = current[int(key)]
+            except (IndexError, ValueError):
+                return None
+        else:
+            return None
+    return current
+
+
+def _eval_condition(left: Any, op: str, right: Any) -> bool:
+    """Evaluate a condition node's comparison with type coercion."""
+    if op == "==":
+        return left == right
+    if op == "!=":
+        return left != right
+    # Try numeric comparison for >, <, >=, <=
+    try:
+        ln = float(left) if left is not None else None
+        rn = float(right) if right is not None else None
+        if ln is not None and rn is not None:
+            if op == ">":
+                return ln > rn
+            if op == "<":
+                return ln < rn
+            if op == ">=":
+                return ln >= rn
+            if op == "<=":
+                return ln <= rn
+    except (TypeError, ValueError):
+        pass
+    # String operators
+    ls = str(left) if left is not None else ""
+    rs = str(right) if right is not None else ""
+    if op == "contains":
+        return rs in ls
+    if op == "not_contains":
+        return rs not in ls
+    if op == "startswith":
+        return ls.startswith(rs)
+    if op == "endswith":
+        return ls.endswith(rs)
+    # Unknown op: default to equality
+    return left == right
+
+
+_PATENT_REPORT_COMMANDS = frozenset({"chart", "excel", "word", "ppt", "all"})
+
+
+def _default_report_title(keyword: str, industry: str = "", *, locale: str = "zh") -> str:
+    kw = (keyword or "").strip()
+    if not kw:
+        return ""
+    ind = (industry or "").strip()
+    if locale.startswith("en"):
+        return f"{kw} ({ind}) Patent Analysis Report" if ind else f"{kw} Patent Analysis Report"
+    return f"{kw}（{ind}）专利分析报告" if ind else f"{kw} 专利分析报告"
+
+
+def _run_display_name(input_payload: dict | None, workflow_name: str) -> str:
+    """List label for a run: user run_label, then report_title / keyword, else workflow name."""
+    payload = input_payload or {}
+    label = str(payload.get("run_label") or "").strip()
+    if label:
+        return label
+    rt = str(payload.get("report_title") or "").strip()
+    if rt:
+        return rt
+    kw = str(payload.get("keyword") or "").strip()
+    if kw:
+        return kw
+    return (workflow_name or "").strip() or "Workflow run"
+
+
+def _strip_blank_skill_params(payload: dict[str, Any]) -> dict[str, Any]:
+    out = dict(payload)
+    for key in ("year_from", "year_to"):
+        if key in out and not str(out.get(key) or "").strip():
+            out.pop(key, None)
+    return out
+
+
+def _apply_patent_report_input(
+    payload: dict[str, Any],
+    input_payload: dict[str, Any],
+    *,
+    locale: str = "zh",
+) -> dict[str, Any]:
+    """Honor run-time report_title (rename) for patent-report chart/export nodes."""
+    if not isinstance(payload, dict):
+        return payload
+    cmd = str(payload.get("command") or "").lower()
+    if cmd not in _PATENT_REPORT_COMMANDS and "sections" not in payload:
+        return payload
+    rt = str(input_payload.get("report_title") or "").strip()
+    if not rt:
+        rt = _default_report_title(
+            str(input_payload.get("keyword") or ""),
+            str(input_payload.get("industry") or ""),
+            locale=locale,
+        )
+    if not rt:
+        return payload
+    out = dict(payload)
+    out["title"] = rt
+    if cmd != "chart" or out.get("filename"):
+        out["filename"] = rt
+    return out
+
+
+def _render_template(value: Any, context: dict[str, Any]) -> Any:
+    if isinstance(value, dict):
+        return {k: _render_template(v, context) for k, v in value.items()}
+    if isinstance(value, list):
+        return [_render_template(v, context) for v in value]
+    if not isinstance(value, str):
+        return value
+
+    match = _TEMPLATE_RE.fullmatch(value.strip())
+    if match:
+        return _resolve_path(match.group(1).strip(), context)
+
+    def replace_var(m: re.Match[str]) -> str:
+        key = m.group(1).strip()
+        resolved = _resolve_path(key, context)
+        if resolved is None:
+            return ""
+        if isinstance(resolved, (dict, list)):
+            return str(resolved)
+        return str(resolved)
+
+    return _TEMPLATE_RE.sub(replace_var, value)
+
+
+class WorkflowService:
+    """Business logic for workflow CRUD and execution."""
+
+    def __init__(self, db: Any = None) -> None:
+        # `db` accepted-and-ignored for call-site compatibility during the
+        # Mongo cutover; Beanie documents talk to the database directly.
+        pass
+
+    async def _get_workflow(self, *, workflow_id: str, user_id: str) -> SkillWorkflow:
+        workflow = await SkillWorkflow.find_one(
+            SkillWorkflow.id == workflow_id, SkillWorkflow.user_id == user_id
+        )
+        if workflow is None:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND, detail="Workflow not found"
+            )
+        return workflow
+
+    async def _load_steps(self, workflow_id: str) -> list[SkillWorkflowStep]:
+        """Beanie has no ORM relationship equivalent to SQLAlchemy's
+        `SkillWorkflow.steps` -- every former `workflow.steps` access is now
+        an explicit query via this helper."""
+        return await SkillWorkflowStep.find(SkillWorkflowStep.workflow_id == workflow_id).to_list()
+
+    async def _load_approvals(self, run_id: str) -> list[SkillWorkflowApproval]:
+        """Replaces the former `run.approvals` relationship access."""
+        return await SkillWorkflowApproval.find(SkillWorkflowApproval.workflow_run_id == run_id).to_list()
+
+    async def _load_step_runs(self, run_id: str) -> list[SkillWorkflowStepRun]:
+        """Replaces the former `run.step_runs` relationship access."""
+        return await SkillWorkflowStepRun.find(SkillWorkflowStepRun.workflow_run_id == run_id).to_list()
+
+    async def _get_skill(
+        self,
+        *,
+        skill_id: str,
+        user_id: str,
+        require_enabled: bool = False,
+    ) -> Skill:
+        skill = await Skill.find_one(Skill.id == skill_id, Skill.user_id == user_id)
+        if skill is None:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=f"Skill not found: {skill_id}",
+            )
+        if require_enabled and not skill.enabled:
+            raise RuntimeError(f"skill '{skill.name}' is disabled")
+        return skill
+
+    async def _get_skill_by_name(
+        self,
+        *,
+        skill_name: str,
+        user_id: str,
+        require_enabled: bool = False,
+    ) -> Skill | None:
+        skill = await Skill.find_one(Skill.name == skill_name, Skill.user_id == user_id)
+        if skill is None:
+            from app.services.skill_service import SkillService
+
+            await SkillService().reload_skills(user_id)
+            skill = await Skill.find_one(Skill.name == skill_name, Skill.user_id == user_id)
+        if skill is not None and require_enabled and not skill.enabled:
+            raise RuntimeError(f"skill '{skill.name}' is disabled")
+        return skill
+
+    async def _resolve_graph_skill_ids(self, graph_json: dict, *, user_id: str) -> dict:
+        graph = dict(graph_json or {})
+        nodes = list(graph.get("nodes") or [])
+        resolved: list[dict[str, Any]] = []
+        for node in nodes:
+            item = dict(node)
+            cfg = dict(item.get("config") or {})
+            if item.get("type") == "skill" and not str(cfg.get("skill_id") or "").strip():
+                skill_name = str(cfg.get("skill_name") or "").strip()
+                if skill_name:
+                    skill = await self._get_skill_by_name(skill_name=skill_name, user_id=user_id)
+                    if skill is not None:
+                        cfg["skill_id"] = skill.id
+            item["config"] = cfg
+            resolved.append(item)
+        graph["nodes"] = resolved
+        return graph
+
+    async def _get_run(self, *, run_id: str, user_id: str) -> SkillWorkflowRun:
+        run = await SkillWorkflowRun.find_one(
+            SkillWorkflowRun.id == run_id, SkillWorkflowRun.user_id == user_id
+        )
+        if run is None:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail="Workflow run not found",
+            )
+        return run
+
+    async def _workflow_name_map(self, workflow_ids: list[str]) -> dict[str, str]:
+        if not workflow_ids:
+            return {}
+        workflows = await SkillWorkflow.find(In(SkillWorkflow.id, workflow_ids)).to_list()
+        return {w.id: w.name for w in workflows}
+
+    async def _alert_webhook_url(self) -> str | None:
+        env_url = os.getenv("WORKFLOW_ALERT_WEBHOOK_URL", "").strip()
+        if env_url:
+            return env_url
+        row = await Setting.find_one(Setting.key == "workflow.alert_webhook_url")
+        if row and row.value:
+            return row.value.strip() or None
+        return None
+
+    async def _send_alert(
+        self,
+        *,
+        event: str,
+        workflow: SkillWorkflow,
+        run: SkillWorkflowRun,
+        message: str,
+        extra: dict[str, Any] | None = None,
+    ) -> None:
+        webhook = await self._alert_webhook_url()
+        if not webhook:
+            return
+        payload = {
+            "event": event,
+            "workflow_id": workflow.id,
+            "workflow_name": workflow.name,
+            "run_id": run.id,
+            "run_status": run.status,
+            "message": message,
+            "trigger_type": run.trigger_type,
+            "started_at": run.started_at.isoformat() if run.started_at else None,
+            "extra": extra or {},
+        }
+        try:
+            async with httpx.AsyncClient(timeout=8.0) as client:
+                await client.post(webhook, json=payload)
+        except Exception as e:
+            logger.warning("workflow alert webhook failed: run=%s err=%s", run.id, e)
+
+        if getattr(settings, "sms_workflow_alert_enabled", False):
+            try:
+                from app.services.notification_service import NotificationService
+
+                notifier = NotificationService()
+                sms_results = await notifier.send_workflow_alert_sms(
+                    event=event,
+                    workflow_name=workflow.name,
+                    run_id=run.id,
+                    message=message,
+                )
+                for item in sms_results:
+                    if not item.get("ok"):
+                        logger.warning(
+                            "workflow alert sms failed: run=%s phone=%s err=%s",
+                            run.id,
+                            item.get("phone"),
+                            item.get("message"),
+                        )
+            except Exception as e:
+                logger.warning("workflow alert sms error: run=%s err=%s", run.id, e)
+
+    async def list_workflows(self, *, user_id: str) -> list[WorkflowResponse]:
+        rows = (
+            await SkillWorkflow.find(SkillWorkflow.user_id == user_id)
+            .sort(-SkillWorkflow.created_at)
+            .to_list()
+        )
+        return [
+            WorkflowResponse(
+                id=row.id,
+                name=row.name,
+                description=row.description,
+                enabled=row.enabled,
+                graph_json=row.graph_json,
+                created_at=row.created_at,
+                updated_at=row.updated_at,
+            )
+            for row in rows
+        ]
+
+    async def create_workflow(
+        self, *, user_id: str, data: WorkflowCreate
+    ) -> WorkflowResponse:
+        from app.services.workflow_entitlements import ensure_can_create_workflow
+
+        user = await User.get(user_id)
+        if user is not None:
+            await ensure_can_create_workflow(user)
+        workflow = SkillWorkflow(
+            user_id=user_id,
+            name=data.name.strip(),
+            description=(data.description or "").strip() or None,
+            enabled=data.enabled,
+            graph_json=None,
+        )
+        await workflow.insert()
+        return WorkflowResponse(
+            id=workflow.id,
+            name=workflow.name,
+            description=workflow.description,
+            enabled=workflow.enabled,
+            graph_json=workflow.graph_json,
+            created_at=workflow.created_at,
+            updated_at=workflow.updated_at,
+        )
+
+    @staticmethod
+    def _template_summary_from_builtin(row: dict[str, Any]) -> dict[str, Any]:
+        return {
+            **row,
+            "builtin": True,
+        }
+
+    @staticmethod
+    def _template_summary_from_model(
+        row: SkillWorkflowTemplate,
+        *,
+        user_id: str | None = None,
+        author_name: str | None = None,
+    ) -> dict[str, Any]:
+        return {
+            "id": row.id,
+            "name": row.name,
+            "description": row.description or "",
+            "category": row.category,
+            "locale": row.locale,
+            "node_count": len((row.graph_json or {}).get("nodes") or []),
+            "builtin": False,
+            "visibility": row.visibility or "private",
+            "author_id": row.user_id,
+            "author_name": author_name,
+            "use_count": int(row.use_count or 0),
+            "is_mine": user_id is not None and row.user_id == user_id,
+        }
+
+    @staticmethod
+    def _locale_filter(lang: str | None, locale: str | None) -> bool:
+        if not lang or not locale:
+            return True
+        return locale == lang
+
+    @staticmethod
+    def _normalize_visibility(
+        visibility: str, *, user_role: str
+    ) -> str:
+        key = (visibility or "private").strip().lower()
+        if key == "system" and user_role != "admin":
+            return "shared"
+        if key not in ("private", "shared", "system"):
+            return "private"
+        return key
+
+    async def list_templates(
+        self, *, user_id: str, locale: str | None = None
+    ) -> list[dict[str, Any]]:
+        builtin = [
+            self._template_summary_from_builtin(t)
+            for t in list_workflow_templates(locale=locale)
+        ]
+        rows = (
+            await SkillWorkflowTemplate.find(SkillWorkflowTemplate.user_id == user_id)
+            .sort(-SkillWorkflowTemplate.updated_at)
+            .to_list()
+        )
+        lang = None
+        if locale:
+            lang = "zh" if locale.lower().startswith("zh") else "en"
+        custom: list[dict[str, Any]] = []
+        for row in rows:
+            if not self._locale_filter(lang, row.locale):
+                continue
+            custom.append(self._template_summary_from_model(row, user_id=user_id))
+        return builtin + custom
+
+    async def list_marketplace(
+        self, *, user_id: str, locale: str | None = None
+    ) -> WorkflowMarketplaceResponse:
+        lang = None
+        if locale:
+            lang = "zh" if locale.lower().startswith("zh") else "en"
+        system = [
+            WorkflowTemplateSummary(
+                **self._template_summary_from_builtin(t),
+                visibility="system",
+                author_name="MChat",
+                is_mine=False,
+            )
+            for t in list_workflow_templates(locale=locale)
+        ]
+        from beanie.operators import Or
+
+        rows = (
+            await SkillWorkflowTemplate.find(
+                Or(
+                    SkillWorkflowTemplate.user_id == user_id,
+                    In(SkillWorkflowTemplate.visibility, ("shared", "system")),
+                )
+            )
+            .sort(-SkillWorkflowTemplate.use_count, -SkillWorkflowTemplate.updated_at)
+            .to_list()
+        )
+        author_ids = list({row.user_id for row in rows if row.user_id})
+        authors: dict[str, User] = {}
+        if author_ids:
+            authors = {u.id: u for u in await User.find(In(User.id, author_ids)).to_list()}
+
+        community: list[WorkflowTemplateSummary] = []
+        mine: list[WorkflowTemplateSummary] = []
+        for row in rows:
+            if not self._locale_filter(lang, row.locale):
+                continue
+            author_user = authors.get(row.user_id)
+            display_name = author_user.display_name if author_user else None
+            username = author_user.username if author_user else None
+            author = (display_name or username or "").strip() or None
+            summary = WorkflowTemplateSummary(
+                **self._template_summary_from_model(
+                    row, user_id=user_id, author_name=author
+                )
+            )
+            if row.user_id == user_id:
+                mine.append(summary)
+            elif row.visibility in ("shared", "system"):
+                community.append(summary)
+        return WorkflowMarketplaceResponse(system=system, community=community, mine=mine)
+
+    async def get_patent_showcase_config(self, *, user_id: str) -> dict[str, Any]:
+        search_skill = resolve_showcase_skill_name(PATENT_SHOWCASE_SEARCH_SKILL)
+        report_skill = resolve_showcase_skill_name(PATENT_SHOWCASE_REPORT_SKILL)
+
+        skills = await Skill.find(Skill.user_id == user_id).to_list()
+        installed_enabled = {
+            str(s.name): bool(s.enabled)
+            for s in skills
+            if s.name
+        }
+        disk_names = {str(s.get("name") or "") for s in SkillLoader().scan_skills()}
+
+        installed = {
+            "search": installed_enabled.get(search_skill, False),
+            "report": installed_enabled.get(report_skill, False),
+        }
+        on_disk = {
+            "search": search_skill in disk_names,
+            "report": report_skill in disk_names,
+        }
+        roots = iter_skills_roots()
+        return {
+            "enabled": showcase_enabled(),
+            "search_skill": search_skill,
+            "report_skill": report_skill,
+            "skills_dir": str(resolve_skills_root()),
+            "extra_skills_dirs": [str(p) for p in roots[1:]],
+            "patent_skills_source": (settings.patent_skills_source or "").strip(),
+            "installed": installed,
+            "on_disk": on_disk,
+            "ready": installed["search"] and installed["report"],
+        }
+
+    async def _get_user_template(
+        self, *, template_id: str, user_id: str
+    ) -> SkillWorkflowTemplate | None:
+        return await SkillWorkflowTemplate.find_one(
+            SkillWorkflowTemplate.id == template_id,
+            SkillWorkflowTemplate.user_id == user_id,
+        )
+
+    async def _get_accessible_user_template(
+        self, *, template_id: str, user_id: str
+    ) -> SkillWorkflowTemplate | None:
+        row = await SkillWorkflowTemplate.get(template_id)
+        if row is None:
+            return None
+        if row.user_id == user_id:
+            return row
+        if (row.visibility or "private") in ("shared", "system"):
+            return row
+        return None
+
+    async def update_template_visibility(
+        self,
+        *,
+        user_id: str,
+        user_role: str,
+        template_id: str,
+        data: WorkflowTemplateVisibilityUpdate,
+    ) -> WorkflowTemplateSummary:
+        row = await self._get_user_template(template_id=template_id, user_id=user_id)
+        if row is None and user_role == "admin":
+            row = await SkillWorkflowTemplate.get(template_id)
+        if row is None:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail="Workflow template not found",
+            )
+        if row.user_id != user_id and user_role != "admin":
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Only the template owner can change visibility",
+            )
+        row.visibility = self._normalize_visibility(data.visibility, user_role=user_role)
+        await row.save()
+        user = await User.get(row.user_id)
+        author = (user.display_name or user.username) if user else None
+        return WorkflowTemplateSummary(
+            **self._template_summary_from_model(
+                row, user_id=user_id, author_name=author
+            )
+        )
+
+    async def save_workflow_as_template(
+        self,
+        *,
+        user_id: str,
+        workflow_id: str,
+        data: WorkflowSaveAsTemplateRequest,
+    ) -> WorkflowTemplateSummary:
+        workflow = await self._get_workflow(workflow_id=workflow_id, user_id=user_id)
+        if not workflow.graph_json or not (workflow.graph_json.get("nodes") or []):
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Workflow has no graph to save as template",
+            )
+        skill_ids = [
+            str((n.get("config") or {}).get("skill_id") or "").strip()
+            for n in workflow.graph_json.get("nodes") or []
+            if n.get("type") == "skill"
+        ]
+        skill_ids = [sid for sid in skill_ids if sid]
+        skill_map: dict[str, str] = {}
+        if skill_ids:
+            skills = await Skill.find(In(Skill.id, skill_ids)).to_list()
+            skill_map = {s.id: s.name for s in skills}
+        graph = graph_for_template_export(workflow.graph_json, skill_map)
+        _ensure_graph_valid(graph)
+        locale = (data.locale or "").strip() or None
+        user = await User.get(user_id)
+        role = user.role if user else "user"
+        visibility = self._normalize_visibility(data.visibility, user_role=role)
+        row = SkillWorkflowTemplate(
+            user_id=user_id,
+            name=data.name.strip(),
+            description=(data.description or "").strip() or None,
+            category=(data.category or "custom").strip() or "custom",
+            locale=locale,
+            graph_json=graph,
+            source_workflow_id=workflow_id,
+            visibility=visibility,
+        )
+        await row.insert()
+        return WorkflowTemplateSummary(**self._template_summary_from_model(row))
+
+    async def delete_user_template(self, *, user_id: str, template_id: str) -> None:
+        row = await self._get_user_template(template_id=template_id, user_id=user_id)
+        if row is None:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail="Workflow template not found",
+            )
+        await row.delete()
+
+    async def create_from_template(
+        self,
+        *,
+        user_id: str,
+        template_id: str,
+        name: str | None = None,
+        description: str | None = None,
+        enabled: bool = True,
+    ) -> WorkflowResponse:
+        from app.services.workflow_entitlements import (
+            ensure_can_create_workflow,
+            ensure_can_save_dag,
+        )
+
+        user = await User.get(user_id)
+        if user is not None:
+            await ensure_can_create_workflow(user)
+            await ensure_can_save_dag(user)
+        tpl = get_workflow_template(template_id)
+        tpl_name: str | None = None
+        tpl_desc: str | None = None
+        graph_source: dict | None = None
+        if tpl is not None:
+            graph_source = tpl["graph_json"]
+            tpl_name = tpl.get("name")
+            tpl_desc = tpl.get("description")
+        else:
+            user_tpl = await self._get_accessible_user_template(
+                template_id=template_id, user_id=user_id
+            )
+            if user_tpl is None:
+                raise HTTPException(
+                    status_code=status.HTTP_404_NOT_FOUND,
+                    detail="Workflow template not found",
+                )
+            graph_source = user_tpl.graph_json
+            tpl_name = user_tpl.name
+            tpl_desc = user_tpl.description
+            user_tpl.use_count = int(user_tpl.use_count or 0) + 1
+        graph_json = await self._resolve_graph_skill_ids(
+            graph_source, user_id=user_id
+        )
+        graph_json = _ensure_graph_valid(graph_json)
+        workflow = SkillWorkflow(
+            user_id=user_id,
+            name=(name or tpl_name or "Workflow").strip(),
+            description=(
+                description if description is not None else tpl_desc
+            ),
+            enabled=enabled,
+            graph_json=graph_json,
+        )
+        await workflow.insert()
+        return WorkflowResponse(
+            id=workflow.id,
+            name=workflow.name,
+            description=workflow.description,
+            enabled=workflow.enabled,
+            graph_json=workflow.graph_json,
+            created_at=workflow.created_at,
+            updated_at=workflow.updated_at,
+        )
+
+    async def update_workflow(
+        self, *, workflow_id: str, user_id: str, data: WorkflowUpdate
+    ) -> WorkflowResponse:
+        workflow = await self._get_workflow(workflow_id=workflow_id, user_id=user_id)
+        payload = data.model_dump(exclude_unset=True)
+        if "name" in payload and payload["name"] is not None:
+            workflow.name = payload["name"].strip()
+        if "description" in payload:
+            workflow.description = (payload["description"] or "").strip() or None
+        if "enabled" in payload and payload["enabled"] is not None:
+            workflow.enabled = bool(payload["enabled"])
+        if "graph_json" in payload:
+            from app.services.workflow_entitlements import ensure_can_save_dag
+
+            user = await User.get(user_id)
+            if user is not None and payload["graph_json"]:
+                await ensure_can_save_dag(user)
+            graph = payload["graph_json"]
+            if graph:
+                graph = await self._resolve_graph_skill_ids(graph, user_id=user_id)
+            workflow.graph_json = _ensure_graph_valid(graph)
+        await workflow.save()
+        return WorkflowResponse(
+            id=workflow.id,
+            name=workflow.name,
+            description=workflow.description,
+            enabled=workflow.enabled,
+            graph_json=workflow.graph_json,
+            created_at=workflow.created_at,
+            updated_at=workflow.updated_at,
+        )
+
+    async def delete_workflow(self, *, workflow_id: str, user_id: str) -> None:
+        workflow = await self._get_workflow(workflow_id=workflow_id, user_id=user_id)
+        await workflow.delete()
+
+    async def list_steps(self, *, workflow_id: str, user_id: str) -> list[WorkflowStepResponse]:
+        await self._get_workflow(workflow_id=workflow_id, user_id=user_id)
+        steps = await self._load_steps(workflow_id)
+        ordered = sorted(steps, key=lambda x: (x.order_index, x.created_at))
+        skill_ids = [s.skill_id for s in ordered]
+        skill_map: dict[str, Skill] = {}
+        if skill_ids:
+            skills = await Skill.find(In(Skill.id, skill_ids)).to_list()
+            skill_map = {s.id: s for s in skills}
+        return [
+            WorkflowStepResponse(
+                id=s.id,
+                step_key=s.step_key,
+                name=s.name,
+                order_index=s.order_index,
+                skill_id=s.skill_id,
+                skill_name=(skill_map.get(s.skill_id).name if skill_map.get(s.skill_id) else ""),
+                payload_template=s.payload_template,
+                on_error=s.on_error,
+                enabled=s.enabled,
+                created_at=s.created_at,
+                updated_at=s.updated_at,
+            )
+            for s in ordered
+        ]
+
+    async def replace_steps(
+        self,
+        *,
+        workflow_id: str,
+        user_id: str,
+        steps: list[WorkflowStepInput],
+    ) -> list[WorkflowStepResponse]:
+        workflow = await self._get_workflow(workflow_id=workflow_id, user_id=user_id)
+        seen_keys: set[str] = set()
+        for step in steps:
+            key = step.step_key.strip()
+            if key in seen_keys:
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail=f"Duplicate step_key: {key}",
+                )
+            seen_keys.add(key)
+            await self._get_skill(skill_id=step.skill_id, user_id=user_id)
+
+        await SkillWorkflowStep.find(SkillWorkflowStep.workflow_id == workflow.id).delete()
+
+        for item in sorted(steps, key=lambda x: x.order_index):
+            row = SkillWorkflowStep(
+                workflow_id=workflow.id,
+                step_key=item.step_key.strip(),
+                name=item.name.strip(),
+                order_index=item.order_index,
+                skill_id=item.skill_id,
+                payload_template=item.payload_template,
+                on_error=item.on_error,
+                enabled=item.enabled,
+            )
+            await row.insert()
+        return await self.list_steps(workflow_id=workflow.id, user_id=user_id)
+
+    async def _execute_graph_workflow(
+        self,
+        *,
+        workflow: SkillWorkflow,
+        run: SkillWorkflowRun,
+        input_payload: dict,
+        resume_state: dict | None = None,
+        approved_nodes: set[str] | None = None,
+        tenant_facing: bool = False,
+    ) -> tuple[str, str | None, dict]:
+        graph_data = _ensure_graph_valid(workflow.graph_json)
+        graph = WorkflowGraph.model_validate(graph_data or {})
+        nodes = {n.id: n for n in graph.nodes}
+        incoming: dict[str, list[str]] = {nid: [] for nid in nodes}
+        outgoing: dict[str, list[Any]] = {nid: [] for nid in nodes}
+        for edge in graph.edges:
+            incoming[edge.target].append(edge.source)
+            outgoing[edge.source].append(edge)
+
+        done: set[str] = set(
+            [str(x) for x in ((resume_state or {}).get("done_nodes") or []) if str(x) in nodes]
+        )
+        clean_input = dict(input_payload or {})
+        run_locale = str(clean_input.pop("_locale", None) or "zh")
+        outputs: dict[str, Any] = {"input": clean_input, "nodes": {}}
+        if isinstance((resume_state or {}).get("outputs"), dict):
+            outputs["nodes"] = dict((resume_state or {}).get("outputs") or {})
+        node_runs: list[dict[str, Any]] = list((resume_state or {}).get("node_runs") or [])
+        approved_nodes = approved_nodes or set()
+        ready: list[str] = []
+        if resume_state and isinstance(resume_state.get("ready_nodes"), list):
+            ready = [str(x) for x in (resume_state.get("ready_nodes") or []) if str(x) in nodes]
+        if not ready:
+            ready = [n.id for n in graph.nodes if n.type == "start" or (not incoming[n.id] and n.id not in done)]
+        if done:
+            for nid in nodes:
+                if nid in done:
+                    continue
+                deps = incoming[nid]
+                if deps and all(dep in done for dep in deps):
+                    ready.append(nid)
+        ready = list(dict.fromkeys([x for x in ready if x not in done]))
+        final_status = "success"
+        final_error: str | None = None
+        pause_reason: dict[str, Any] | None = None
+
+        async def ensure_pending_approval(node_id: str, node_name: str | None, request_payload: dict | None) -> str:
+            existing = await SkillWorkflowApproval.find_one(
+                SkillWorkflowApproval.workflow_run_id == run.id,
+                SkillWorkflowApproval.node_id == node_id,
+                SkillWorkflowApproval.status == "pending",
+            )
+            if existing is not None:
+                return existing.id
+            row = SkillWorkflowApproval(
+                workflow_run_id=run.id,
+                workflow_id=workflow.id,
+                user_id=workflow.user_id,
+                node_id=node_id,
+                node_name=node_name,
+                status="pending",
+                request_payload=request_payload or {},
+            )
+            await row.insert()
+            return row.id
+
+        async def run_node(node_id: str) -> tuple[str, dict[str, Any]]:
+            node = nodes[node_id]
+            started = datetime.now(timezone.utc)
+            record: dict[str, Any] = {
+                "node_id": node.id,
+                "node_type": node.type,
+                "node_name": node.name or node.id,
+                "status": "running",
+                "started_at": started.isoformat(),
+            }
+            cfg = node.config or {}
+            try:
+                # 'group' nodes are visual-only containers; skip during execution
+                if node.type == "group":
+                    record["result"] = {}
+                    record["status"] = "success"
+                    return node_id, record
+                if node.type == "start":
+                    # Validate required input_fields
+                    for field in (cfg.get("input_fields") or []):
+                        if isinstance(field, dict) and field.get("required"):
+                            fkey = str(field.get("key") or "").strip()
+                            if fkey and not str(outputs.get("input", {}).get(fkey) or "").strip():
+                                raise RuntimeError(
+                                    f"Missing required input field: {field.get('label') or fkey}"
+                                )
+                    record["result"] = outputs.get("input") or {}
+                    record["status"] = "success"
+                    return node_id, record
+                if node.type == "condition":
+                    left_path = str((cfg.get("left") or "")).strip()
+                    op = str((cfg.get("op") or "==")).strip().lower()
+                    right_raw = cfg.get("right")
+                    left = _resolve_path(left_path, outputs) if left_path else None
+                    # right 也支持模板渲染，允许动态比较
+                    right = _render_template(right_raw, outputs) if right_raw is not None else None
+                    ok = _eval_condition(left, op, right)
+                    record["result"] = {"condition": ok, "left": left, "right": right, "op": op}
+                    record["status"] = "success"
+                    return node_id, record
+                if node.type == "approval":
+                    approvals = input_payload.get("approvals") if isinstance(input_payload, dict) else {}
+                    approved = (
+                        node.id in approved_nodes
+                        or bool(isinstance(approvals, dict) and approvals.get(node.id) is True)
+                    )
+                    if not approved:
+                        approval_id = await ensure_pending_approval(
+                            node_id=node.id,
+                            node_name=node.name,
+                            request_payload={
+                                "run_id": run.id,
+                                "workflow_id": workflow.id,
+                                "node_id": node.id,
+                                "node_name": node.name,
+                                "node_config": cfg,
+                            },
+                        )
+                        record["status"] = "paused"
+                        record["result"] = {
+                            "approval_required": True,
+                            "approval_id": approval_id,
+                        }
+                        return node_id, record
+                    record["result"] = {"approved": True}
+                    record["status"] = "success"
+                    return node_id, record
+                if node.type == "end":
+                    record["result"] = {
+                        "output": _json_safe(dict(outputs.get("nodes") or {}))
+                    }
+                    record["status"] = "success"
+                    return node_id, record
+                if node.type == "merge":
+                    sections: dict[str, Any] = {}
+                    for src_id in incoming.get(node_id, []):
+                        src_node = nodes.get(src_id)
+                        label = (src_node.name if src_node and src_node.name else None) or src_id
+                        sections[str(label)] = {
+                            "node_id": src_id,
+                            "result": _snapshot_node_result(
+                                outputs.get("nodes", {}).get(src_id)
+                            ),
+                        }
+                    record["result"] = {"sections": sections, "merged": True}
+                    record["status"] = "success"
+                    return node_id, record
+
+                if node.type == "batch":
+                    # Find child nodes inside this batch container
+                    child_nodes = [n for n in graph.nodes if n.parentId == node.id]
+                    if child_nodes:
+                        # Child nodes (sub-workflow): execute chain for each item
+                        list_path = str(cfg.get("list_path") or "").strip()
+                        if not list_path:
+                            raise RuntimeError("batch node with children requires config.list_path")
+                        items_raw = _resolve_path(list_path, outputs)
+                        items: list[Any] = []
+                        if isinstance(items_raw, list):
+                            items = list(items_raw)
+                        elif isinstance(items_raw, str) and items_raw.strip():
+                            stripped = items_raw.strip()
+                            if stripped.startswith("["):
+                                try:
+                                    import json as _json
+                                    parsed = _json.loads(stripped)
+                                    items = parsed if isinstance(parsed, list) else [parsed]
+                                except Exception:
+                                    items = [{"line": l.strip()} for l in stripped.split("\n") if l.strip()]
+                            else:
+                                items = [{"line": l.strip()} for l in stripped.split("\n") if l.strip()]
+                        if not items:
+                            record["result"] = {"items": [], "count": 0}
+                            record["status"] = "success"
+                            return node_id, record
+                        max_concurrent = max(1, int(cfg.get("max_concurrent") or 3))
+                        # Build child node chain (topological sort)
+                        child_ids = {n.id for n in child_nodes}
+                        child_incoming: dict[str, list[str]] = {}
+                        child_outgoing: dict[str, list[WorkflowGraphEdge]] = {}
+                        for cn in child_nodes:
+                            child_incoming[cn.id] = []
+                            child_outgoing[cn.id] = []
+                        for edge in graph.edges:
+                            if edge.source in child_ids and edge.target in child_ids:
+                                child_incoming[edge.target].append(edge.source)
+                                child_outgoing[edge.source].append(edge)
+                        # Topological sort
+                        sorted_children: list[str] = []
+                        visited: set[str] = set()
+                        ready = [n.id for n in child_nodes if not child_incoming[n.id]]
+                        while ready:
+                            nid = ready.pop(0)
+                            if nid in visited:
+                                continue
+                            visited.add(nid)
+                            sorted_children.append(nid)
+                            for edge in child_outgoing[nid]:
+                                target = edge.target
+                                if all(s in visited for s in child_incoming[target]):
+                                    ready.append(target)
+                        if not sorted_children:
+                            sorted_children = [n.id for n in child_nodes]
+                        child_node_map = {n.id: n for n in child_nodes}
+
+                        async def _run_batch_child(item_idx: int, item: Any) -> dict:
+                            local_outputs = {
+                                "input": dict(outputs.get("input") or {}),
+                                "nodes": dict(outputs.get("nodes") or {}),
+                                "item": item,
+                                "item_value": item.get("line") if isinstance(item, dict) and "line" in item else item,
+                            }
+                            node_results: dict[str, Any] = {}
+                            for cid in sorted_children:
+                                cn = child_node_map[cid]
+                                if cn.type != "skill":
+                                    node_results[cid] = {"result": {}, "status": "skipped"}
+                                    local_outputs["nodes"][cid] = node_results[cid]
+                                    continue
+                                child_skill_name = str((cn.config or {}).get("skill_name") or "").strip()
+                                child_skill_id = str((cn.config or {}).get("skill_id") or "").strip()
+                                skill = await _resolve_workflow_skill(
+                                    skill_id=child_skill_id,
+                                    skill_name=child_skill_name,
+                                    user_id=workflow.user_id,
+                                    require_enabled=True,
+                                )
+                                if skill is None:
+                                    node_results[cid] = {"result": {"error": f"Skill not found: {child_skill_name or child_skill_id}"}, "status": "failed"}
+                                    local_outputs["nodes"][cid] = node_results[cid]
+                                    continue
+                                pt = (cn.config or {}).get("payload_template") or {}
+                                payload = _render_template(pt, local_outputs)
+                                if not isinstance(payload, dict):
+                                    payload = {"value": payload}
+                                else:
+                                    payload = _strip_blank_skill_params(payload)
+                                try:
+                                    raw = await _execute_skill_for_user(workflow.user_id, skill, payload, tenant_facing=tenant_facing)
+                                    result = _to_result_dict(raw)
+                                    node_results[cid] = {"result": result, "status": "success"}
+                                except Exception as exc:
+                                    node_results[cid] = {"result": {"error": str(exc)}, "status": "failed"}
+                                local_outputs["nodes"][cid] = node_results[cid]
+                            return {"index": item_idx, "item": item, "children": node_results}
+
+                        sem = asyncio.Semaphore(max_concurrent)
+                        # Mongo cutover: each concurrent batch child used to need
+                        # its own SQLAlchemy session (sharing one across
+                        # asyncio.gather coroutines wasn't safe). Beanie queries
+                        # have no such session-sharing constraint, so `_bounded`
+                        # just calls `_run_batch_child` directly under the
+                        # concurrency semaphore now.
+                        async def _bounded(item_idx: int, item: Any) -> dict:
+                            async with sem:
+                                return await _run_batch_child(item_idx, item)
+                        tasks = [_bounded(i, it) for i, it in enumerate(items)]
+                        batch_results = list(await asyncio.gather(*tasks))
+                        record["result"] = {"items": batch_results, "count": len(items), "children": [n.id for n in child_nodes]}
+                        record["status"] = "success"
+                        return node_id, record
+
+                    # No child nodes: use config-based approach (backward compat)
+                    list_path = str(cfg.get("list_path") or "").strip()
+                    if not list_path:
+                        raise RuntimeError("batch node requires config.list_path")
+                    items_raw = _resolve_path(list_path, outputs)
+                    items: list[Any] = []
+                    if isinstance(items_raw, list):
+                        items = list(items_raw)
+                    elif isinstance(items_raw, str) and items_raw.strip():
+                        stripped = items_raw.strip()
+                        if stripped.startswith("["):
+                            try:
+                                import json as _json
+                                parsed = _json.loads(stripped)
+                                items = parsed if isinstance(parsed, list) else [parsed]
+                            except Exception:
+                                items = [{"line": l.strip()} for l in stripped.split("\n") if l.strip()]
+                        else:
+                            items = [{"line": l.strip()} for l in stripped.split("\n") if l.strip()]
+                    if not items:
+                        record["result"] = {"items": [], "count": 0}
+                        record["status"] = "success"
+                        return node_id, record
+                    item_key = str(cfg.get("item_key") or "").strip()
+                    skill_name = str(cfg.get("skill_name") or "").strip()
+                    if not skill_name:
+                        raise RuntimeError("batch node requires config.skill_name")
+                    skill = await self._get_skill_by_name(
+                        skill_name=skill_name,
+                        user_id=workflow.user_id,
+                        require_enabled=True,
+                    )
+                    if skill is None:
+                        raise RuntimeError(f"batch node: skill '{skill_name}' not found")
+                    payload_tpl = cfg.get("payload_template") or {}
+                    max_concurrent = max(1, int(cfg.get("max_concurrent") or 3))
+                    batch_results: list[Any] = []
+                    sem = asyncio.Semaphore(max_concurrent)
+
+                    async def _run_batch_item(idx: int, item: Any) -> Any:
+                        async with sem:
+                            ctx = outputs.copy()
+                            if item_key and isinstance(item, dict):
+                                ctx["item"] = item
+                                ctx["item_value"] = item.get(item_key)
+                            else:
+                                ctx["item"] = item
+                                ctx["item_value"] = item
+                            payload = _render_template(payload_tpl, ctx)
+                            if not isinstance(payload, dict):
+                                payload = {"value": payload}
+                            try:
+                                raw = await _execute_skill_for_user(
+                                    workflow.user_id, skill, payload,
+                                    tenant_facing=tenant_facing,
+                                )
+                                return {"index": idx, "item": item, "result": _to_result_dict(raw)}
+                            except Exception as exc:
+                                return {"index": idx, "item": item, "error": str(exc)}
+
+                    tasks = [_run_batch_item(i, item) for i, item in enumerate(items)]
+                    batch_results = list(await asyncio.gather(*tasks))
+                    record["result"] = {"items": batch_results, "count": len(items)}
+                    record["status"] = "success"
+                    return node_id, record
+
+                # skill node. Mongo cutover: no more dedicated per-node
+                # SQLAlchemy session -- Beanie queries have no session-sharing
+                # constraint across concurrent graph branches.
+                skill_id = str((cfg.get("skill_id") or "")).strip()
+                skill_name = str((cfg.get("skill_name") or "")).strip()
+                skill = await _resolve_workflow_skill(
+                    skill_id=skill_id,
+                    skill_name=skill_name,
+                    user_id=workflow.user_id,
+                    require_enabled=True,
+                )
+                if skill is None:
+                    raise RuntimeError(
+                        "skill node requires config.skill_id or resolvable config.skill_name"
+                    )
+                payload_template = cfg.get("payload_template") or {}
+                payload = _render_template(payload_template, outputs)
+                if not isinstance(payload, dict):
+                    payload = {"value": payload}
+                else:
+                    payload = _strip_blank_skill_params(payload)
+                if skill.name == "patent-report":
+                    payload = _apply_patent_report_input(
+                        payload,
+                        outputs.get("input") or {},
+                        locale=run_locale,
+                    )
+                retry_count = int(cfg.get("retry_count") or 0)
+                timeout_s = int(cfg.get("timeout_seconds") or 0)
+                last_error: Exception | None = None
+                for _attempt in range(retry_count + 1):
+                    try:
+                        raw = await _execute_skill_for_user(
+                            workflow.user_id,
+                            skill,
+                            payload,
+                            timeout_s=timeout_s,
+                            tenant_facing=tenant_facing,
+                        )
+                        result = _to_result_dict(raw)
+                        has_error = bool(isinstance(raw, dict) and raw.get("error"))
+                        if has_error:
+                            raise RuntimeError(str(result.get("error")))
+                        record["payload"] = payload
+                        record["result"] = result
+                        record["status"] = "success"
+                        return node_id, record
+                    except Exception as e:
+                        last_error = e
+                raise RuntimeError(str(last_error) if last_error else "skill execution failed")
+            except Exception as e:
+                record["status"] = "failed"
+                record["error"] = str(e)
+                return node_id, record
+            finally:
+                finished = datetime.now(timezone.utc)
+                record["finished_at"] = finished.isoformat()
+                record["duration_ms"] = _duration_ms(started, finished)
+
+        while ready:
+            batch = [nid for nid in ready if nid not in done]
+            ready = []
+            if not batch:
+                break
+            results = await asyncio.gather(*[run_node(nid) for nid in batch])
+            hit_pause = False
+            for node_id, rec in results:
+                node_runs.append(rec)
+                if rec.get("status") == "paused":
+                    outputs["nodes"][node_id] = rec.get("result")
+                    if not hit_pause:
+                        pause_reason = {
+                            "node_id": node_id,
+                            "node_name": rec.get("node_name"),
+                            "approval_id": (rec.get("result") or {}).get("approval_id"),
+                        }
+                        final_status = "paused"
+                        final_error = "approval required"
+                        hit_pause = True
+                    # Paused nodes wait for approval — they are not 'done'.
+                    # Don't break: keep recording sibling results below so
+                    # they aren't re-executed on resume. Only suppress new
+                    # downstream scheduling (hit_pause guard).
+                    continue
+                done.add(node_id)
+                outputs["nodes"][node_id] = rec.get("result")
+                if rec.get("status") == "failed" and not hit_pause:
+                    final_status = "failed"
+                    final_error = rec.get("error") or "node failed"
+                if not hit_pause:
+                    for edge in outgoing.get(node_id, []):
+                        target = edge.target
+                        deps = incoming[target]
+                        if all(dep in done for dep in deps) and target not in done:
+                            target_node = nodes[target]
+                            if nodes[node_id].type == "condition":
+                                cond = rec.get("result", {}).get("condition")
+                                edge_cond = (edge.condition or "default").lower()
+                                if edge_cond == "true" and cond is not True:
+                                    continue
+                                if edge_cond == "false" and cond is not False:
+                                    continue
+                            ready.append(target)
+            if hit_pause:
+                ready = []
+                break
+
+        payload = {
+            "graph": graph.model_dump(),
+            "node_runs": _json_safe(node_runs),
+            "outputs": _json_safe(outputs.get("nodes")),
+            "engine_state": {
+                "done_nodes": sorted(list(done)),
+                "outputs": _json_safe(outputs.get("nodes")),
+                "ready_nodes": ready,
+                "paused": final_status == "paused",
+                "pause_reason": pause_reason,
+            },
+        }
+        return final_status, final_error, _json_safe(payload)
+
+    async def run_once(
+        self, *, workflow_id: str, user_id: str, input_payload: dict | None = None
+    ) -> WorkflowRunDetailResponse:
+        """Enqueue workflow run; returns immediately while execution continues in background."""
+        from app.services.workflow_entitlements import ensure_can_run_workflow
+
+        user = await User.get(user_id)
+        if user is not None:
+            await ensure_can_run_workflow(user)
+        workflow = await self._get_workflow(workflow_id=workflow_id, user_id=user_id)
+        if not workflow.enabled:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Workflow is disabled",
+            )
+        payload = input_payload or {}
+        started_at = datetime.now(timezone.utc)
+        run = SkillWorkflowRun(
+            workflow_id=workflow.id,
+            user_id=workflow.user_id,
+            trigger_type="manual",
+            status="running",
+            input_payload=payload,
+            started_at=started_at,
+        )
+        await run.insert()
+
+        task = asyncio.create_task(
+            _run_workflow_in_background(
+                run_id=run.id,
+                workflow_id=workflow.id,
+                user_id=user_id,
+                input_payload=payload,
+                trigger_type="manual",
+            )
+        )
+        task.add_done_callback(_log_background_workflow_task)
+
+        return await self.get_run_detail(run_id=run.id, user_id=user_id)
+
+    async def _execute_existing_run(
+        self,
+        *,
+        workflow: SkillWorkflow,
+        run: SkillWorkflowRun,
+        trigger_type: str,
+        input_payload: dict,
+    ) -> SkillWorkflowRun:
+        """Run graph/steps for a row already in status=running."""
+        if workflow.graph_json and isinstance(workflow.graph_json, dict) and workflow.graph_json.get("nodes"):
+            tenant_facing = _tenant_facing_from_trigger(trigger_type)
+            final_status, final_error, output_payload = await self._execute_graph_workflow(
+                workflow=workflow,
+                run=run,
+                input_payload=input_payload,
+                tenant_facing=tenant_facing,
+            )
+            finished_at = datetime.now(timezone.utc)
+            run.status = final_status
+            run.error = final_error
+            run.output_payload = _json_safe(output_payload)
+            run.duration_ms = _duration_ms(run.started_at, finished_at)
+            if final_status in {"success", "failed"}:
+                run.finished_at = finished_at
+            else:
+                run.finished_at = None
+            if final_status == "failed":
+                await self._send_alert(
+                    event="workflow.run.failed",
+                    workflow=workflow,
+                    run=run,
+                    message=final_error or "run failed",
+                    extra={"trigger_type": trigger_type},
+                )
+            return run
+        return await self._execute_step_workflow_for_run(
+            workflow=workflow,
+            run=run,
+            input_payload=input_payload,
+            trigger_type=trigger_type,
+        )
+
+    async def _execute_step_workflow_for_run(
+        self,
+        *,
+        workflow: SkillWorkflow,
+        run: SkillWorkflowRun,
+        input_payload: dict,
+        trigger_type: str,
+    ) -> SkillWorkflowRun:
+        all_steps = await self._load_steps(workflow.id)
+        steps = sorted(
+            [s for s in all_steps if s.enabled],
+            key=lambda x: (x.order_index, x.created_at),
+        )
+        context: dict[str, Any] = {"input": input_payload, "steps": {}}
+        final_status = "success"
+        final_error: str | None = None
+        tenant_facing = _tenant_facing_from_trigger(trigger_type)
+
+        for step in steps:
+            skill = await self._get_skill(
+                skill_id=step.skill_id,
+                user_id=workflow.user_id,
+                require_enabled=True,
+            )
+            step_started = datetime.now(timezone.utc)
+            payload = _render_template(step.payload_template or {}, context)
+            if not isinstance(payload, dict):
+                payload = {"value": payload}
+
+            step_run = SkillWorkflowStepRun(
+                workflow_run_id=run.id,
+                step_id=step.id,
+                skill_id=step.skill_id,
+                status="running",
+                payload=payload,
+                started_at=step_started,
+            )
+            await step_run.insert()
+
+            try:
+                raw_result = await _execute_skill_for_user(
+                    workflow.user_id,
+                    skill,
+                    payload,
+                    tenant_facing=tenant_facing,
+                )
+                result = _to_result_dict(raw_result)
+                step_finished = datetime.now(timezone.utc)
+                failed = bool(isinstance(raw_result, dict) and raw_result.get("error"))
+                step_run.status = "failed" if failed else "success"
+                step_run.result = result
+                step_run.error = str(result.get("error")) if failed else None
+                step_run.finished_at = step_finished
+                step_run.duration_ms = _duration_ms(step_started, step_finished)
+                context["steps"][step.step_key] = {
+                    "status": step_run.status,
+                    "payload": payload,
+                    "result": result,
+                    "error": step_run.error,
+                }
+                if failed:
+                    final_status = "failed"
+                    final_error = step_run.error
+                    if step.on_error == "stop":
+                        break
+            except Exception as e:
+                step_finished = datetime.now(timezone.utc)
+                step_run.status = "failed"
+                step_run.error = str(e)
+                step_run.finished_at = step_finished
+                step_run.duration_ms = _duration_ms(step_started, step_finished)
+                context["steps"][step.step_key] = {
+                    "status": "failed",
+                    "payload": payload,
+                    "result": None,
+                    "error": step_run.error,
+                }
+                final_status = "failed"
+                final_error = step_run.error
+                if step.on_error == "stop":
+                    break
+
+            await step_run.save()
+
+        finished_at = datetime.now(timezone.utc)
+        run.status = final_status
+        run.error = final_error
+        run.output_payload = _json_safe({"steps": context.get("steps")})
+        run.finished_at = finished_at
+        run.duration_ms = _duration_ms(run.started_at, finished_at)
+        if final_status != "success":
+            await self._send_alert(
+                event="workflow.run.failed",
+                workflow=workflow,
+                run=run,
+                message=final_error or "run failed",
+                extra={"trigger_type": trigger_type},
+            )
+        return run
+
+    async def execute_workflow(
+        self,
+        *,
+        workflow: SkillWorkflow,
+        trigger_type: str,
+        input_payload: dict,
+    ) -> SkillWorkflowRun:
+        started_at = datetime.now(timezone.utc)
+        run = SkillWorkflowRun(
+            workflow_id=workflow.id,
+            user_id=workflow.user_id,
+            trigger_type=trigger_type,
+            status="running",
+            input_payload=input_payload,
+            started_at=started_at,
+        )
+        await run.insert()
+        return await self._execute_existing_run(
+            workflow=workflow,
+            run=run,
+            trigger_type=trigger_type,
+            input_payload=input_payload,
+        )
+
+    async def list_pending_approvals(
+        self, *, user_id: str, workflow_id: str | None = None, limit: int = 100
+    ) -> list[WorkflowApprovalResponse]:
+        safe_limit = max(1, min(limit, 500))
+        criteria = [
+            SkillWorkflowApproval.user_id == user_id,
+            SkillWorkflowApproval.status == "pending",
+        ]
+        if workflow_id:
+            criteria.append(SkillWorkflowApproval.workflow_id == workflow_id)
+        rows = (
+            await SkillWorkflowApproval.find(*criteria)
+            .sort(-SkillWorkflowApproval.created_at)
+            .limit(safe_limit)
+            .to_list()
+        )
+        name_map = await self._workflow_name_map([r.workflow_id for r in rows])
+        return [
+            WorkflowApprovalResponse(
+                id=r.id,
+                workflow_run_id=r.workflow_run_id,
+                workflow_id=r.workflow_id,
+                workflow_name=name_map.get(r.workflow_id, ""),
+                node_id=r.node_id,
+                node_name=r.node_name,
+                status=r.status,
+                request_payload=r.request_payload,
+                decision_payload=r.decision_payload,
+                comment=r.comment,
+                created_at=r.created_at,
+                decided_at=r.decided_at,
+                approved_by=r.approved_by,
+            )
+            for r in rows
+        ]
+
+    async def _decision_approval(
+        self,
+        *,
+        approval_id: str,
+        user_id: str,
+        decision: str,
+        request: WorkflowApprovalDecisionRequest,
+    ) -> WorkflowApprovalResponse:
+        row = await SkillWorkflowApproval.find_one(
+            SkillWorkflowApproval.id == approval_id,
+            SkillWorkflowApproval.user_id == user_id,
+        )
+        if row is None:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail="Approval task not found",
+            )
+        if row.status != "pending":
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Approval task is already decided",
+            )
+
+        row.status = decision
+        row.comment = (request.comment or "").strip() or None
+        row.decision_payload = request.decision_payload or {}
+        row.approved_by = user_id
+        row.decided_at = datetime.now(timezone.utc)
+        await row.save()
+
+        run = await self._get_run(run_id=row.workflow_run_id, user_id=user_id)
+        workflow = await self._get_workflow(workflow_id=row.workflow_id, user_id=user_id)
+        if decision == "rejected":
+            run.status = "failed"
+            run.error = f"approval rejected at node {row.node_id}"
+            run.finished_at = datetime.now(timezone.utc)
+            run.duration_ms = _duration_ms(run.started_at, run.finished_at)
+            await self._send_alert(
+                event="workflow.approval.rejected",
+                workflow=workflow,
+                run=run,
+                message=run.error or "approval rejected",
+                extra={"approval_id": row.id, "node_id": row.node_id},
+            )
+            await run.save()
+        elif request.auto_resume:
+            await self.resume_run(
+                run_id=row.workflow_run_id,
+                user_id=user_id,
+                request=WorkflowRunResumeRequest(payload={}),
+            )
+
+        name_map = await self._workflow_name_map([row.workflow_id])
+        return WorkflowApprovalResponse(
+            id=row.id,
+            workflow_run_id=row.workflow_run_id,
+            workflow_id=row.workflow_id,
+            workflow_name=name_map.get(row.workflow_id, ""),
+            node_id=row.node_id,
+            node_name=row.node_name,
+            status=row.status,
+            request_payload=row.request_payload,
+            decision_payload=row.decision_payload,
+            comment=row.comment,
+            created_at=row.created_at,
+            decided_at=row.decided_at,
+            approved_by=row.approved_by,
+        )
+
+    async def approve_task(
+        self, *, approval_id: str, user_id: str, request: WorkflowApprovalDecisionRequest
+    ) -> WorkflowApprovalResponse:
+        return await self._decision_approval(
+            approval_id=approval_id,
+            user_id=user_id,
+            decision="approved",
+            request=request,
+        )
+
+    async def reject_task(
+        self, *, approval_id: str, user_id: str, request: WorkflowApprovalDecisionRequest
+    ) -> WorkflowApprovalResponse:
+        return await self._decision_approval(
+            approval_id=approval_id,
+            user_id=user_id,
+            decision="rejected",
+            request=request,
+        )
+
+    async def resume_run(
+        self, *, run_id: str, user_id: str, request: WorkflowRunResumeRequest
+    ) -> WorkflowRunDetailResponse:
+        run = await self._get_run(run_id=run_id, user_id=user_id)
+        if run.status != "paused":
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Only paused run can be resumed",
+            )
+        workflow = await self._get_workflow(workflow_id=run.workflow_id, user_id=user_id)
+        graph_enabled = bool(
+            workflow.graph_json
+            and isinstance(workflow.graph_json, dict)
+            and workflow.graph_json.get("nodes")
+        )
+        if not graph_enabled:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Run is not graph workflow run",
+            )
+
+        merged_payload = dict(run.input_payload or {})
+        extra_payload = request.payload or {}
+        if isinstance(extra_payload, dict):
+            merged_payload.update(extra_payload)
+        approvals = await self._load_approvals(run.id)
+        approval_flags = {
+            row.node_id: True for row in approvals if row.status == "approved"
+        }
+        if approval_flags:
+            merged_payload["approvals"] = {
+                **(merged_payload.get("approvals") or {}),
+                **approval_flags,
+            }
+
+        resume_state = {}
+        if isinstance(run.output_payload, dict):
+            resume_state = dict(run.output_payload.get("engine_state") or {})
+            resume_state["node_runs"] = list(run.output_payload.get("node_runs") or [])
+
+        run.status = "running"
+        run.error = None
+        final_status, final_error, output_payload = await self._execute_graph_workflow(
+            workflow=workflow,
+            run=run,
+            input_payload=merged_payload,
+            resume_state=resume_state,
+            approved_nodes=set(approval_flags.keys()),
+            tenant_facing=_tenant_facing_from_trigger(run.trigger_type or ""),
+        )
+        now = datetime.now(timezone.utc)
+        run.status = final_status
+        run.error = final_error
+        run.input_payload = merged_payload
+        run.output_payload = _json_safe(output_payload)
+        if final_status in {"success", "failed"}:
+            run.finished_at = now
+            run.duration_ms = _duration_ms(run.started_at, now)
+        else:
+            run.finished_at = None
+            run.duration_ms = _duration_ms(run.started_at, now)
+
+        if final_status == "failed":
+            await self._send_alert(
+                event="workflow.run.failed",
+                workflow=workflow,
+                run=run,
+                message=final_error or "run failed",
+                extra={"resume": True},
+            )
+        await run.save()
+        return await self.get_run_detail(run_id=run.id, user_id=user_id)
+
+    async def list_runs(
+        self, *, user_id: str, workflow_id: str | None = None, limit: int = 50
+    ) -> list[WorkflowRunResponse]:
+        safe_limit = max(1, min(limit, 200))
+        criteria = [SkillWorkflowRun.user_id == user_id]
+        if workflow_id:
+            criteria.append(SkillWorkflowRun.workflow_id == workflow_id)
+        runs = (
+            await SkillWorkflowRun.find(*criteria)
+            .sort(-SkillWorkflowRun.started_at)
+            .limit(safe_limit)
+            .to_list()
+        )
+
+        workflow_ids = [r.workflow_id for r in runs]
+        wf_map: dict[str, SkillWorkflow] = {}
+        if workflow_ids:
+            workflows = await SkillWorkflow.find(In(SkillWorkflow.id, workflow_ids)).to_list()
+            wf_map = {w.id: w for w in workflows}
+
+        return [
+            WorkflowRunResponse(
+                id=r.id,
+                workflow_id=r.workflow_id,
+                workflow_name=(wf_map.get(r.workflow_id).name if wf_map.get(r.workflow_id) else ""),
+                display_name=_run_display_name(
+                    r.input_payload,
+                    wf_map.get(r.workflow_id).name if wf_map.get(r.workflow_id) else "",
+                ),
+                trigger_type=r.trigger_type,
+                status=r.status,
+                input_payload=r.input_payload,
+                output_payload=r.output_payload,
+                error=r.error,
+                started_at=r.started_at,
+                finished_at=r.finished_at,
+                duration_ms=r.duration_ms,
+            )
+            for r in runs
+        ]
+
+    async def get_run_detail(self, *, run_id: str, user_id: str) -> WorkflowRunDetailResponse:
+        run = await SkillWorkflowRun.find_one(
+            SkillWorkflowRun.id == run_id, SkillWorkflowRun.user_id == user_id
+        )
+        if run is None:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail="Workflow run not found",
+            )
+
+        workflow = await SkillWorkflow.find_one(SkillWorkflow.id == run.workflow_id)
+        all_step_runs = await self._load_step_runs(run.id)
+        all_approvals = await self._load_approvals(run.id)
+
+        step_ids = [r.step_id for r in all_step_runs]
+        skill_ids = [r.skill_id for r in all_step_runs]
+
+        step_map: dict[str, SkillWorkflowStep] = {}
+        if step_ids:
+            steps = await SkillWorkflowStep.find(In(SkillWorkflowStep.id, step_ids)).to_list()
+            step_map = {s.id: s for s in steps}
+        skill_map: dict[str, Skill] = {}
+        if skill_ids:
+            skills = await Skill.find(In(Skill.id, skill_ids)).to_list()
+            skill_map = {s.id: s for s in skills}
+
+        step_runs = sorted(all_step_runs, key=lambda x: x.started_at)
+        step_responses = [
+            WorkflowStepRunResponse(
+                id=sr.id,
+                step_id=sr.step_id,
+                step_key=(step_map.get(sr.step_id).step_key if step_map.get(sr.step_id) else ""),
+                step_name=(step_map.get(sr.step_id).name if step_map.get(sr.step_id) else ""),
+                skill_id=sr.skill_id,
+                skill_name=(skill_map.get(sr.skill_id).name if skill_map.get(sr.skill_id) else ""),
+                status=sr.status,
+                payload=sr.payload,
+                result=sr.result,
+                error=sr.error,
+                started_at=sr.started_at,
+                finished_at=sr.finished_at,
+                duration_ms=sr.duration_ms,
+            )
+            for sr in step_runs
+        ]
+        pending_rows = [a for a in all_approvals if a.status == "pending"]
+        pending_items = [
+            WorkflowApprovalResponse(
+                id=a.id,
+                workflow_run_id=a.workflow_run_id,
+                workflow_id=a.workflow_id,
+                workflow_name=(workflow.name if workflow else ""),
+                node_id=a.node_id,
+                node_name=a.node_name,
+                status=a.status,
+                request_payload=a.request_payload,
+                decision_payload=a.decision_payload,
+                comment=a.comment,
+                created_at=a.created_at,
+                decided_at=a.decided_at,
+                approved_by=a.approved_by,
+            )
+            for a in sorted(pending_rows, key=lambda x: x.created_at)
+        ]
+
+        return WorkflowRunDetailResponse(
+            id=run.id,
+            workflow_id=run.workflow_id,
+            workflow_name=(workflow.name if workflow else ""),
+            display_name=_run_display_name(run.input_payload, workflow.name if workflow else ""),
+            trigger_type=run.trigger_type,
+            status=run.status,
+            input_payload=run.input_payload,
+            output_payload=run.output_payload,
+            error=run.error,
+            started_at=run.started_at,
+            finished_at=run.finished_at,
+            duration_ms=run.duration_ms,
+            step_runs=step_responses,
+            node_runs=(
+                run.output_payload.get("node_runs")
+                if isinstance(run.output_payload, dict)
+                else None
+            ),
+            pending_approvals=pending_items,
+            can_resume=(run.status == "paused" and len(pending_items) == 0),
+        )
+
+    async def update_run_label(
+        self, *, run_id: str, user_id: str, run_label: str
+    ) -> WorkflowRunResponse:
+        run = await self._get_run(run_id=run_id, user_id=user_id)
+        workflow = await SkillWorkflow.find_one(SkillWorkflow.id == run.workflow_id)
+        workflow_name = workflow.name if workflow else ""
+        payload = dict(run.input_payload or {})
+        payload["run_label"] = run_label.strip()
+        run.input_payload = payload
+        await run.save()
+        return WorkflowRunResponse(
+            id=run.id,
+            workflow_id=run.workflow_id,
+            workflow_name=workflow_name,
+            display_name=_run_display_name(run.input_payload, workflow_name),
+            trigger_type=run.trigger_type,
+            status=run.status,
+            input_payload=run.input_payload,
+            output_payload=run.output_payload,
+            error=run.error,
+            started_at=run.started_at,
+            finished_at=run.finished_at,
+            duration_ms=run.duration_ms,
+        )
+
+    async def delete_run(self, *, run_id: str, user_id: str) -> None:
+        run = await self._get_run(run_id=run_id, user_id=user_id)
+        if run.status == "running":
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Cannot delete a running workflow run; wait until it finishes or fails",
+            )
+        await run.delete()

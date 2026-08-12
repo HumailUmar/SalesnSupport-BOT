@@ -1,0 +1,55 @@
+services:
+  redis:
+    image: redis:7-alpine
+    restart: unless-stopped
+    ports:
+      - "6379:6379"
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+
+  app:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    restart: unless-stopped
+    env_file:
+      - .env
+    environment:
+      # MONGODB_URI/MONGODB_DATABASE come from .env (the real Atlas cluster) --
+      # no local Mongo container in this stack, matching the app's actual
+      # runtime database since the Mongo cutover.
+      REDIS_URL: redis://redis:6379/0
+      # Real Engine Room backend (../backend, run separately -- see its own
+      # docker-compose.yml). host.docker.internal resolves to the host from
+      # inside this container (Docker Desktop on Windows/Mac) -- override in
+      # .env if the backend is reachable a different way (e.g. a shared
+      # Docker network, or a real deployed URL) and recreate this container
+      # (`docker compose up -d --build app`) to pick it up. The mock Engine
+      # Room (tests/mocks/engine_room.py via httpx.ASGITransport, plus the
+      # standalone scripts/run_mock_engine_room_full.py for manual testing)
+      # is no longer part of this compose stack -- see services/crm_client.py's
+      # module docstring for the mock-vs-real contract split.
+      ENGINE_ROOM_BASE_URL: ${ENGINE_ROOM_BASE_URL:-http://host.docker.internal:8000}
+    ports:
+      - "3001:3001"
+    depends_on:
+      redis:
+        condition: service_healthy
+    volumes:
+      # Uploads live in the repo at ./app/uploads, reached through this same
+      # bind mount -- UPLOAD_DIR is ./app/uploads, so the container writes to
+      # /srv/app/app/uploads and the files are directly visible on the host.
+      # They used to go to a `mchat_uploads` named volume, which on Windows
+      # only exists inside the Docker VM and needed `docker compose cp` to
+      # read. That volume is gone; `docker volume rm ai_module1_mchat_uploads`
+      # clears the old copy if it is still around.
+      - ./app:/srv/app/app
+      - mchat_skills:/srv/app/skills
+      - mchat_tenants:/srv/app/data/tenants
+
+volumes:
+  mchat_skills:
+  mchat_tenants:

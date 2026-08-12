@@ -1,0 +1,65 @@
+[project]
+name = "mchat"
+version = "0.1.0"
+description = "mchat - Multi-tenant AI Chat Platform (Bot Engine)"
+requires-python = ">=3.11,<3.13"
+dependencies = [
+    "fastapi>=0.115,<0.116",
+    "uvicorn[standard]>=0.32,<0.33",
+    "starlette>=0.40,<0.41",
+    "pydantic>=2.9,<3",
+    "pydantic-settings>=2.6,<3",
+    # MongoDB Atlas (Motor async driver + Beanie ODM) -- the app's actual
+    # runtime database since the full Mongo cutover; see app/mongo/.
+    "motor>=3.6,<4",
+    "beanie>=1.27,<2",
+    "redis>=5.1,<6",
+    "loguru>=0.7,<0.8",
+    "python-jose[cryptography]>=3.3,<4",
+    "bcrypt>=4.2,<5",
+    "httpx>=0.27,<0.28",
+    "apscheduler>=3.10,<4",
+    "openai>=1.54,<2",
+    "python-multipart>=0.0.12,<0.1",
+    "docker>=7.1,<8",
+    # Document text extraction. Core, not optional: TRD §4.5 "File & Image
+    # Reading" is a shipped product feature (a client uploads their assignment
+    # brief mid-conversation), not knowledge-base-ingestion tooling. As an
+    # optional extra these were simply absent from the built image, so every
+    # PDF/DOCX upload silently extracted nothing.
+    "python-docx>=1.1,<2",
+    "pdfplumber>=0.11,<0.12",
+]
+
+[project.optional-dependencies]
+# Vector store for RAG (STRUCTURE_ai_module.md: Milvus present in reusable code)
+milvus = ["pymilvus>=2.4,<3"]
+# Local (non-API) embedding models
+local-embeddings = ["sentence-transformers>=3.2,<4"]
+# Local (non-API) speech-to-text
+local-stt = ["faster-whisper>=1.0,<2"]
+# Document parsing (.docx / .pdf). Promoted to a core dependency above for
+# TRD §4.5 file reading; kept here as an alias so existing install commands
+# and docs referencing `.[docs]` keep resolving.
+docs = ["python-docx>=1.1,<2", "pdfplumber>=0.11,<0.12"]
+# Optional LLM providers beyond the OpenAI-compatible default
+anthropic = ["anthropic>=0.39,<0.40"]
+gemini = ["google-genai>=0.3,<0.4"]
+# WeChat channel adapter
+wechat = ["wechatpy>=1.8,<2"]
+# S3/MinIO object storage backend
+s3 = ["boto3>=1.35,<2"]
+# Test suite (tests wire Beanie directly against a disposable Mongo
+# instance -- motor/beanie are already core dependencies above)
+test = ["pytest>=8.3,<9", "pytest-asyncio>=0.24,<0.25"]
+
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools.packages.find]
+include = ["app*"]
+
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
+testpaths = ["tests"]

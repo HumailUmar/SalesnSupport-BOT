@@ -1,0 +1,878 @@
+{
+  "info": {
+    "name": "Sales n Support Bot - Core Bot Engine API",
+    "description": "Core Bot Engine API surface (Auth, Agent Configs, Chat, Knowledge Base, Channels/WhatsApp, Engine Room Bridge, Health, Dashboard, Widget) - updated through Phase 9 (reply-pipeline assembly: mode detection/Question Bank/order lookup/negotiation/escalation now live in POST /api/chat/send and the WhatsApp webhook; new POST /api/bot/message/send for Engine Room's proactive-message push; Customer Config gained escalation/voice/file-reading/grade-threshold fields) plus a post-Phase-9 TRD compliance pass (two new read-only Chat endpoints - conversation summary/memory; Customer Config gained chunk_size; debounce default changed 10->2). See API.md and CLAUDE.md's \"TRD Compliance Pass (post-Phase 9)\" section for full field-level docs. Run folders top to bottom on first import - Login and the two Create Config requests populate collection variables that later requests reuse automatically.",
+    "schema": "https://schema.getpostman.com/json/collection/v2.1.0/collection.json"
+  },
+  "auth": {
+    "type": "bearer",
+    "bearer": [{ "key": "token", "value": "{{token}}", "type": "string" }]
+  },
+  "variable": [
+    { "key": "base_url", "value": "http://localhost:3001", "type": "string" },
+    { "key": "token", "value": "", "type": "string" },
+    { "key": "ai_config_id", "value": "", "type": "string" },
+    { "key": "customer_config_id", "value": "", "type": "string" },
+    { "key": "conversation_id", "value": "", "type": "string" },
+    { "key": "kb_id", "value": "", "type": "string" },
+    { "key": "doc_id", "value": "", "type": "string" },
+    { "key": "channel_id", "value": "", "type": "string" },
+    { "key": "user_id", "value": "", "type": "string" }
+  ],
+  "item": [
+    {
+      "name": "Auth",
+      "item": [
+        {
+          "name": "Bootstrap Hint (default admin creds)",
+          "request": {
+            "auth": { "type": "noauth" },
+            "method": "GET",
+            "header": [],
+            "url": { "raw": "{{base_url}}/api/auth/bootstrap", "host": ["{{base_url}}"], "path": ["api", "auth", "bootstrap"] }
+          }
+        },
+        {
+          "name": "Login",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "exec": [
+                  "const data = pm.response.json();",
+                  "if (data.access_token) {",
+                  "    pm.collectionVariables.set('token', data.access_token);",
+                  "    if (data.user && data.user.id) { pm.collectionVariables.set('user_id', data.user.id); }",
+                  "    console.log('Saved token to {{token}}');",
+                  "}",
+                  "pm.test('Login succeeded (200) with access_token', function () {",
+                  "    pm.response.to.have.status(200);",
+                  "    pm.expect(data.access_token).to.be.a('string').and.not.empty;",
+                  "});"
+                ],
+                "type": "text/javascript"
+              }
+            }
+          ],
+          "request": {
+            "auth": { "type": "noauth" },
+            "method": "POST",
+            "header": [{ "key": "Content-Type", "value": "application/json" }],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"username\": \"admin\",\n  \"password\": \"admin123\"\n}"
+            },
+            "url": { "raw": "{{base_url}}/api/auth/login", "host": ["{{base_url}}"], "path": ["api", "auth", "login"] }
+          }
+        },
+        {
+          "name": "Get Current User (me)",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": { "raw": "{{base_url}}/api/auth/me", "host": ["{{base_url}}"], "path": ["api", "auth", "me"] }
+          }
+        },
+        {
+          "name": "List Users (admin)",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": { "raw": "{{base_url}}/api/auth/users", "host": ["{{base_url}}"], "path": ["api", "auth", "users"] }
+          }
+        },
+        {
+          "name": "Register New User",
+          "request": {
+            "auth": { "type": "noauth" },
+            "method": "POST",
+            "header": [{ "key": "Content-Type", "value": "application/json" }],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"username\": \"test_agent_1\",\n  \"password\": \"TestPass123!\",\n  \"display_name\": \"Test Agent\"\n}"
+            },
+            "url": { "raw": "{{base_url}}/api/auth/register", "host": ["{{base_url}}"], "path": ["api", "auth", "register"] }
+          }
+        },
+        {
+          "name": "Change Password",
+          "request": {
+            "method": "POST",
+            "header": [{ "key": "Content-Type", "value": "application/json" }],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"current_password\": \"admin123\",\n  \"new_password\": \"admin123\"\n}"
+            },
+            "url": { "raw": "{{base_url}}/api/auth/change-password", "host": ["{{base_url}}"], "path": ["api", "auth", "change-password"] },
+            "description": "Sample re-sets the same password so it's safe to click Send without locking yourself out. Change new_password to actually rotate it."
+          }
+        }
+      ]
+    },
+    {
+      "name": "Agent Configs",
+      "item": [
+        {
+          "name": "Create AI Config (placeholder key)",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "exec": [
+                  "const data = pm.response.json();",
+                  "if (data.id) {",
+                  "    pm.collectionVariables.set('ai_config_id', data.id);",
+                  "    console.log('Saved AI config id to {{ai_config_id}}: ' + data.id);",
+                  "}",
+                  "pm.test('AI config created (201)', function () { pm.response.to.have.status(201); });"
+                ],
+                "type": "text/javascript"
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [{ "key": "Content-Type", "value": "application/json" }],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"name\": \"Test OpenAI Config\",\n  \"provider\": \"openai\",\n  \"model\": \"gpt-4o-mini\",\n  \"api_key\": \"sk-test-placeholder\",\n  \"system_prompt\": \"You are a helpful sales and support assistant.\",\n  \"temperature\": 0.7,\n  \"max_tokens\": 2048,\n  \"is_default\": true\n}"
+            },
+            "url": { "raw": "{{base_url}}/api/agents/ai-configs", "host": ["{{base_url}}"], "path": ["api", "agents", "ai-configs"] },
+            "description": "Storing an AI config never calls the provider - a placeholder api_key is fine. Only ai-configs/test and ai-configs/models actually call out to the real LLM API."
+          }
+        },
+        {
+          "name": "List AI Configs",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": { "raw": "{{base_url}}/api/agents/ai-configs", "host": ["{{base_url}}"], "path": ["api", "agents", "ai-configs"] }
+          }
+        },
+        {
+          "name": "Get AI Config by id",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": { "raw": "{{base_url}}/api/agents/ai-configs/{{ai_config_id}}", "host": ["{{base_url}}"], "path": ["api", "agents", "ai-configs", "{{ai_config_id}}"] }
+          }
+        },
+        {
+          "name": "Update AI Config",
+          "request": {
+            "method": "PUT",
+            "header": [{ "key": "Content-Type", "value": "application/json" }],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"temperature\": 0.5\n}"
+            },
+            "url": { "raw": "{{base_url}}/api/agents/ai-configs/{{ai_config_id}}", "host": ["{{base_url}}"], "path": ["api", "agents", "ai-configs", "{{ai_config_id}}"] }
+          }
+        },
+        {
+          "name": "Test AI Connection (NEEDS REAL LLM KEY)",
+          "request": {
+            "method": "POST",
+            "header": [{ "key": "Content-Type", "value": "application/json" }],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"config_id\": \"{{ai_config_id}}\",\n  \"provider\": \"openai\",\n  \"api_key\": \"\",\n  \"model\": \"gpt-4o-mini\"\n}"
+            },
+            "url": { "raw": "{{base_url}}/api/agents/ai-configs/test", "host": ["{{base_url}}"], "path": ["api", "agents", "ai-configs", "test"] },
+            "description": "Will fail with the placeholder key from the Create step - expected without a real provider API key. Set api_key to a real key (or leave empty + set config_id to a config that already has a real key saved) to actually pass."
+          }
+        },
+        {
+          "name": "List Provider Models (NEEDS REAL LLM KEY)",
+          "request": {
+            "method": "POST",
+            "header": [{ "key": "Content-Type", "value": "application/json" }],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"config_id\": \"{{ai_config_id}}\",\n  \"provider\": \"openai\",\n  \"api_key\": \"\"\n}"
+            },
+            "url": { "raw": "{{base_url}}/api/agents/ai-configs/models", "host": ["{{base_url}}"], "path": ["api", "agents", "ai-configs", "models"] }
+          }
+        },
+        {
+          "name": "Create Customer (Product) Config",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "exec": [
+                  "const data = pm.response.json();",
+                  "if (data.id) {",
+                  "    pm.collectionVariables.set('customer_config_id', data.id);",
+                  "    console.log('Saved customer config id to {{customer_config_id}}: ' + data.id);",
+                  "}",
+                  "pm.test('Customer config created (201)', function () { pm.response.to.have.status(201); });"
+                ],
+                "type": "text/javascript"
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [{ "key": "Content-Type", "value": "application/json" }],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"name\": \"Test Product\",\n  \"short_code\": \"testprod\",\n  \"ai_config_id\": \"{{ai_config_id}}\",\n  \"welcome_message\": \"Hi! How can I help you today?\",\n  \"enabled\": true,\n  \"agent_name\": \"Aisha\",\n  \"business_name\": \"Test Business\",\n  \"tone\": \"friendly\",\n  \"language_default\": \"en\",\n  \"session_timeout_hours\": 24,\n  \"memory_window_n\": 20,\n  \"debounce_window_seconds\": 2,\n  \"price_validity_hours\": 24,\n  \"support_keywords\": [\"refund\", \"order status\", \"complaint\"],\n  \"question_bank_confidence_threshold\": 0.5,\n  \"escalation_keywords\": [\"speak to manager\", \"account manager\"],\n  \"escalation_handover_message\": \"Thanks for reaching out - I've flagged this for our team and they'll follow up shortly.\",\n  \"feature_voice_enabled\": false,\n  \"feature_file_reading_enabled\": false,\n  \"grade_failure_threshold\": 40,\n  \"grade_low_threshold\": 60,\n  \"chunk_size\": 1000\n}"
+            },
+            "url": { "raw": "{{base_url}}/api/agents/customer-configs", "host": ["{{base_url}}"], "path": ["api", "agents", "customer-configs"] },
+            "description": "escalation_keywords/escalation_handover_message/feature_voice_enabled/feature_file_reading_enabled (Phase 7) and grade_failure_threshold/grade_low_threshold (Phase 9) were only added to this request/response schema as part of the same update that added the Send Proactive Message request below - they existed as DB columns earlier but were never settable via this API until now. debounce_window_seconds default changed 10->2 and chunk_size (default 1000) was added in the post-Phase-9 TRD compliance pass (TRD Platform Standard #4 / TRD Section 4.3.2)."
+          }
+        },
+        {
+          "name": "List Customer Configs",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": { "raw": "{{base_url}}/api/agents/customer-configs", "host": ["{{base_url}}"], "path": ["api", "agents", "customer-configs"] }
+          }
+        },
+        {
+          "name": "Get Customer Config by id",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": { "raw": "{{base_url}}/api/agents/customer-configs/{{customer_config_id}}", "host": ["{{base_url}}"], "path": ["api", "agents", "customer-configs", "{{customer_config_id}}"] }
+          }
+        },
+        {
+          "name": "Update Customer Config",
+          "request": {
+            "method": "PUT",
+            "header": [{ "key": "Content-Type", "value": "application/json" }],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"name\": \"Test Product\",\n  \"welcome_message\": \"Hello! Updated welcome message.\",\n  \"enabled\": true\n}"
+            },
+            "url": { "raw": "{{base_url}}/api/agents/customer-configs/{{customer_config_id}}", "host": ["{{base_url}}"], "path": ["api", "agents", "customer-configs", "{{customer_config_id}}"] }
+          }
+        },
+        {
+          "name": "Delete Customer Config",
+          "request": {
+            "method": "DELETE",
+            "header": [],
+            "url": { "raw": "{{base_url}}/api/agents/customer-configs/{{customer_config_id}}", "host": ["{{base_url}}"], "path": ["api", "agents", "customer-configs", "{{customer_config_id}}"] },
+            "description": "Run this LAST if you want to clean up - it will break later requests in this collection run that rely on {{customer_config_id}} (Widget folder, Chat folder if reused)."
+          }
+        },
+        {
+          "name": "Delete AI Config",
+          "request": {
+            "method": "DELETE",
+            "header": [],
+            "url": { "raw": "{{base_url}}/api/agents/ai-configs/{{ai_config_id}}", "host": ["{{base_url}}"], "path": ["api", "agents", "ai-configs", "{{ai_config_id}}"] },
+            "description": "Run this LAST - deletes the AI config created above."
+          }
+        }
+      ]
+    },
+    {
+      "name": "Chat",
+      "item": [
+        {
+          "name": "Create Conversation",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "exec": [
+                  "const data = pm.response.json();",
+                  "if (data.id) {",
+                  "    pm.collectionVariables.set('conversation_id', data.id);",
+                  "    console.log('Saved conversation id to {{conversation_id}}: ' + data.id);",
+                  "}",
+                  "pm.test('Conversation created (201)', function () { pm.response.to.have.status(201); });"
+                ],
+                "type": "text/javascript"
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [{ "key": "Content-Type", "value": "application/json" }],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"title\": \"Test Conversation\",\n  \"ai_config_id\": \"{{ai_config_id}}\",\n  \"customer_id\": \"{{customer_config_id}}\"\n}"
+            },
+            "url": { "raw": "{{base_url}}/api/chat/conversations", "host": ["{{base_url}}"], "path": ["api", "chat", "conversations"] }
+          }
+        },
+        {
+          "name": "Send Message (works with NO LLM key)",
+          "request": {
+            "method": "POST",
+            "header": [{ "key": "Content-Type", "value": "application/json" }],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"conversation_id\": \"{{conversation_id}}\",\n  \"content\": \"Hi, I'd like to check the status of my order.\",\n  \"role\": \"user\"\n}"
+            },
+            "url": { "raw": "{{base_url}}/api/chat/send", "host": ["{{base_url}}"], "path": ["api", "chat", "send"] },
+            "description": "Returns immediately with the persisted user message - the AI reply is generated by a decoupled background task and does NOT block this response. Safe to run with zero LLM credentials configured."
+          }
+        },
+        {
+          "name": "List Conversations",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{base_url}}/api/chat/conversations?skip=0&limit=50",
+              "host": ["{{base_url}}"],
+              "path": ["api", "chat", "conversations"],
+              "query": [
+                { "key": "skip", "value": "0" },
+                { "key": "limit", "value": "50" }
+              ]
+            }
+          }
+        },
+        {
+          "name": "Get Conversation Stats",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": { "raw": "{{base_url}}/api/chat/conversations/stats", "host": ["{{base_url}}"], "path": ["api", "chat", "conversations", "stats"] }
+          }
+        },
+        {
+          "name": "Get Conversation by id",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": { "raw": "{{base_url}}/api/chat/conversations/{{conversation_id}}", "host": ["{{base_url}}"], "path": ["api", "chat", "conversations", "{{conversation_id}}"] }
+          }
+        },
+        {
+          "name": "Get Conversation Summary",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": { "raw": "{{base_url}}/api/chat/conversations/{{conversation_id}}/summary", "host": ["{{base_url}}"], "path": ["api", "chat", "conversations", "{{conversation_id}}", "summary"] },
+            "description": "New in the post-Phase-9 TRD compliance pass (TRD Section 5.1). Returns the rolling ConversationSummary if one has been generated yet - summary is null until the conversation crosses the summary-refresh threshold."
+          }
+        },
+        {
+          "name": "Get Conversation Memory",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": { "raw": "{{base_url}}/api/chat/conversations/{{conversation_id}}/memory", "host": ["{{base_url}}"], "path": ["api", "chat", "conversations", "{{conversation_id}}", "memory"] },
+            "description": "New in the post-Phase-9 TRD compliance pass (TRD Section 5.1). Returns memory_window_n, message counts, whether a summary exists, and session-expiry state."
+          }
+        },
+        {
+          "name": "Init Visitor Conversation (public)",
+          "request": {
+            "auth": { "type": "noauth" },
+            "method": "POST",
+            "header": [{ "key": "Content-Type", "value": "application/json" }],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"visitor_id\": \"visitor_test_1\",\n  \"title\": \"Visitor Chat\",\n  \"ai_config_id\": \"{{ai_config_id}}\"\n}"
+            },
+            "url": { "raw": "{{base_url}}/api/chat/conversations/init", "host": ["{{base_url}}"], "path": ["api", "chat", "conversations", "init"] }
+          }
+        },
+        {
+          "name": "Close Conversation",
+          "request": {
+            "method": "POST",
+            "header": [],
+            "url": { "raw": "{{base_url}}/api/chat/conversations/{{conversation_id}}/close", "host": ["{{base_url}}"], "path": ["api", "chat", "conversations", "{{conversation_id}}", "close"] },
+            "description": "Run LAST in this folder - closes the conversation used by Send Message above."
+          }
+        }
+      ]
+    },
+    {
+      "name": "Knowledge Base",
+      "item": [
+        {
+          "name": "Create Knowledge Base",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "exec": [
+                  "const data = pm.response.json();",
+                  "if (data.id) {",
+                  "    pm.collectionVariables.set('kb_id', data.id);",
+                  "    console.log('Saved kb id to {{kb_id}}: ' + data.id);",
+                  "}",
+                  "pm.test('Knowledge base created (201)', function () { pm.response.to.have.status(201); });"
+                ],
+                "type": "text/javascript"
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [{ "key": "Content-Type", "value": "application/json" }],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"name\": \"Test Knowledge Base\",\n  \"description\": \"FAQ / product docs for testing\",\n  \"enabled\": true\n}"
+            },
+            "url": { "raw": "{{base_url}}/api/knowledge/bases", "host": ["{{base_url}}"], "path": ["api", "knowledge", "bases"] }
+          }
+        },
+        {
+          "name": "List Knowledge Bases",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": { "raw": "{{base_url}}/api/knowledge/bases", "host": ["{{base_url}}"], "path": ["api", "knowledge", "bases"] }
+          }
+        },
+        {
+          "name": "Get Knowledge Base by id",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": { "raw": "{{base_url}}/api/knowledge/bases/{{kb_id}}", "host": ["{{base_url}}"], "path": ["api", "knowledge", "bases", "{{kb_id}}"] }
+          }
+        },
+        {
+          "name": "Update Knowledge Base",
+          "request": {
+            "method": "PATCH",
+            "header": [{ "key": "Content-Type", "value": "application/json" }],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"description\": \"Updated description\"\n}"
+            },
+            "url": { "raw": "{{base_url}}/api/knowledge/bases/{{kb_id}}", "host": ["{{base_url}}"], "path": ["api", "knowledge", "bases", "{{kb_id}}"] }
+          }
+        },
+        {
+          "name": "Add Document (NEEDS embedding provider)",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "exec": [
+                  "const data = pm.response.json();",
+                  "if (data.id) {",
+                  "    pm.collectionVariables.set('doc_id', data.id);",
+                  "    console.log('Saved document id to {{doc_id}}: ' + data.id);",
+                  "}"
+                ],
+                "type": "text/javascript"
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [{ "key": "Content-Type", "value": "application/json" }],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"title\": \"Return Policy\",\n  \"content\": \"Items can be returned within 30 days of purchase with a valid receipt.\",\n  \"source\": \"manual\"\n}"
+            },
+            "url": { "raw": "{{base_url}}/api/knowledge/bases/{{kb_id}}/documents", "host": ["{{base_url}}"], "path": ["api", "knowledge", "bases", "{{kb_id}}", "documents"] },
+            "description": "Indexing calls the knowledge base's embedding provider (default: ollama, local). If no embedding provider is reachable this may return a 500/error - that's expected in a bare docker compose setup with no Ollama container."
+          }
+        },
+        {
+          "name": "List Documents",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": { "raw": "{{base_url}}/api/knowledge/bases/{{kb_id}}/documents", "host": ["{{base_url}}"], "path": ["api", "knowledge", "bases", "{{kb_id}}", "documents"] }
+          }
+        },
+        {
+          "name": "Search Knowledge Base (NEEDS embedding provider)",
+          "request": {
+            "method": "POST",
+            "header": [{ "key": "Content-Type", "value": "application/json" }],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"query\": \"What is the return policy?\",\n  \"knowledge_base_id\": \"{{kb_id}}\",\n  \"top_k\": 5\n}"
+            },
+            "url": { "raw": "{{base_url}}/api/knowledge/search", "host": ["{{base_url}}"], "path": ["api", "knowledge", "search"] }
+          }
+        },
+        {
+          "name": "List Embedding Models",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": { "raw": "{{base_url}}/api/knowledge/embedding-models", "host": ["{{base_url}}"], "path": ["api", "knowledge", "embedding-models"] }
+          }
+        },
+        {
+          "name": "Delete Document",
+          "request": {
+            "method": "DELETE",
+            "header": [],
+            "url": { "raw": "{{base_url}}/api/knowledge/documents/{{doc_id}}", "host": ["{{base_url}}"], "path": ["api", "knowledge", "documents", "{{doc_id}}"] }
+          }
+        },
+        {
+          "name": "Delete Knowledge Base",
+          "request": {
+            "method": "DELETE",
+            "header": [],
+            "url": { "raw": "{{base_url}}/api/knowledge/bases/{{kb_id}}", "host": ["{{base_url}}"], "path": ["api", "knowledge", "bases", "{{kb_id}}"] },
+            "description": "Run LAST in this folder."
+          }
+        }
+      ]
+    },
+    {
+      "name": "Channels (WhatsApp)",
+      "item": [
+        {
+          "name": "Create Channel (whatsapp)",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "exec": [
+                  "const data = pm.response.json();",
+                  "if (data.id) {",
+                  "    pm.collectionVariables.set('channel_id', data.id);",
+                  "    console.log('Saved channel id to {{channel_id}}: ' + data.id);",
+                  "}",
+                  "pm.test('Channel created (201)', function () { pm.response.to.have.status(201); });"
+                ],
+                "type": "text/javascript"
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [{ "key": "Content-Type", "value": "application/json" }],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"name\": \"Test WhatsApp Channel\",\n  \"channel_type\": \"whatsapp\",\n  \"enabled\": true,\n  \"config\": {\n    \"phone_number_id\": \"000000000000000\",\n    \"access_token\": \"dummy-token-for-testing\",\n    \"verify_token\": \"my-verify-token\",\n    \"app_secret\": \"\"\n  }\n}"
+            },
+            "url": { "raw": "{{base_url}}/api/channels", "host": ["{{base_url}}"], "path": ["api", "channels"] },
+            "description": "Dummy phone_number_id/access_token are fine for testing inbound webhook parsing - outbound sends back to WhatsApp will fail without a real Meta token, but that happens async and won't affect this response. Leaving app_secret empty disables signature verification on the webhook POST below."
+          }
+        },
+        {
+          "name": "List Channels",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": { "raw": "{{base_url}}/api/channels", "host": ["{{base_url}}"], "path": ["api", "channels"] }
+          }
+        },
+        {
+          "name": "Get Channel by id",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": { "raw": "{{base_url}}/api/channels/{{channel_id}}", "host": ["{{base_url}}"], "path": ["api", "channels", "{{channel_id}}"] }
+          }
+        },
+        {
+          "name": "Get Webhook Info",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": { "raw": "{{base_url}}/api/channels/{{channel_id}}/webhook-info", "host": ["{{base_url}}"], "path": ["api", "channels", "{{channel_id}}", "webhook-info"] }
+          }
+        },
+        {
+          "name": "WhatsApp Webhook Verify (public GET)",
+          "request": {
+            "auth": { "type": "noauth" },
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{base_url}}/api/channels/webhook/whatsapp/{{channel_id}}?hub.mode=subscribe&hub.verify_token=my-verify-token&hub.challenge=CHALLENGE_ACCEPTED",
+              "host": ["{{base_url}}"],
+              "path": ["api", "channels", "webhook", "whatsapp", "{{channel_id}}"],
+              "query": [
+                { "key": "hub.mode", "value": "subscribe" },
+                { "key": "hub.verify_token", "value": "my-verify-token" },
+                { "key": "hub.challenge", "value": "CHALLENGE_ACCEPTED" }
+              ]
+            },
+            "description": "hub.verify_token must match the verify_token set on the channel's config in the Create Channel step above."
+          }
+        },
+        {
+          "name": "WhatsApp Webhook Receive (public POST, simulated inbound message)",
+          "request": {
+            "auth": { "type": "noauth" },
+            "method": "POST",
+            "header": [{ "key": "Content-Type", "value": "application/json" }],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"object\": \"whatsapp_business_account\",\n  \"entry\": [\n    {\n      \"id\": \"WHATSAPP_BUSINESS_ACCOUNT_ID\",\n      \"changes\": [\n        {\n          \"value\": {\n            \"messaging_product\": \"whatsapp\",\n            \"metadata\": {\n              \"display_phone_number\": \"15551234567\",\n              \"phone_number_id\": \"000000000000000\"\n            },\n            \"contacts\": [\n              { \"profile\": { \"name\": \"Test Customer\" }, \"wa_id\": \"15559876543\" }\n            ],\n            \"messages\": [\n              {\n                \"from\": \"15559876543\",\n                \"id\": \"wamid.TESTMESSAGEID123\",\n                \"timestamp\": \"1710000000\",\n                \"type\": \"text\",\n                \"text\": { \"body\": \"Hi, I want to check my order status\" }\n              }\n            ]\n          },\n          \"field\": \"messages\"\n        }\n      ]\n    }\n  ]\n}"
+            },
+            "url": { "raw": "{{base_url}}/api/channels/webhook/whatsapp/{{channel_id}}", "host": ["{{base_url}}"], "path": ["api", "channels", "webhook", "whatsapp", "{{channel_id}}"] },
+            "description": "Standard Meta WhatsApp Cloud API webhook payload shape. No X-Hub-Signature-256 header needed since app_secret was left empty on the channel. This exercises dedupe/debounce/mode-detection/bot-reply pipeline exactly like a real inbound message - AI reply generation is async, same no-key-needed caveat as /api/chat/send."
+          }
+        },
+        {
+          "name": "Test Channel Connection",
+          "request": {
+            "method": "POST",
+            "header": [{ "key": "Content-Type", "value": "application/json" }],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"channel_type\": \"whatsapp\",\n  \"config\": {\n    \"phone_number_id\": \"000000000000000\",\n    \"access_token\": \"dummy-token-for-testing\"\n  }\n}"
+            },
+            "url": { "raw": "{{base_url}}/api/channels/test", "host": ["{{base_url}}"], "path": ["api", "channels", "test"] }
+          }
+        },
+        {
+          "name": "Update Channel",
+          "request": {
+            "method": "PUT",
+            "header": [{ "key": "Content-Type", "value": "application/json" }],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"enabled\": true\n}"
+            },
+            "url": { "raw": "{{base_url}}/api/channels/{{channel_id}}", "host": ["{{base_url}}"], "path": ["api", "channels", "{{channel_id}}"] }
+          }
+        },
+        {
+          "name": "Delete Channel",
+          "request": {
+            "method": "DELETE",
+            "header": [],
+            "url": { "raw": "{{base_url}}/api/channels/{{channel_id}}", "host": ["{{base_url}}"], "path": ["api", "channels", "{{channel_id}}"] },
+            "description": "Run LAST in this folder."
+          }
+        }
+      ]
+    },
+    {
+      "name": "Engine Room Bridge",
+      "item": [
+        {
+          "name": "Force Support Release",
+          "request": {
+            "auth": { "type": "noauth" },
+            "method": "POST",
+            "header": [{ "key": "Content-Type", "value": "application/json" }],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"conversation_id\": \"{{conversation_id}}\"\n}"
+            },
+            "url": { "raw": "{{base_url}}/api/bot/mode/force-support", "host": ["{{base_url}}"], "path": ["api", "bot", "mode", "force-support"] },
+            "description": "No auth needed while ENGINE_ROOM_API_KEY is unset in .env (the default). If a conversation has no active escalation this safely returns {ok: true, released: 0}."
+          }
+        },
+        {
+          "name": "Send Proactive Message",
+          "request": {
+            "auth": { "type": "noauth" },
+            "method": "POST",
+            "header": [{ "key": "Content-Type", "value": "application/json" }],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"conversation_id\": \"{{conversation_id}}\",\n  \"template_name\": \"delivery_reminder\",\n  \"variables\": {\n    \"task\": \"Essay\",\n    \"deadline\": \"2026-08-01\"\n  }\n}"
+            },
+            "url": { "raw": "{{base_url}}/api/bot/message/send", "host": ["{{base_url}}"], "path": ["api", "bot", "message", "send"] },
+            "description": "New in Phase 9. Engine Room pushes a proactive/follow-up message here; Bot Engine resolves the conversation's channel and sends it (falls back to a plain-text render + conversation-history log if the channel isn't a supported one, e.g. widget). Use either conversation_id or phone_number, not both required. On a real WhatsApp channel this becomes a Meta template message - template_name must be a real Meta-approved template to actually deliver there, but the call itself always succeeds and persists a Message row regardless."
+          }
+        },
+        {
+          "name": "Send Proactive Message - order_confirmation (fetches credentials)",
+          "request": {
+            "auth": { "type": "noauth" },
+            "method": "POST",
+            "header": [{ "key": "Content-Type", "value": "application/json" }],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"conversation_id\": \"{{conversation_id}}\",\n  \"template_name\": \"order_confirmation\",\n  \"variables\": {\n    \"client_id\": \"client-demo-1\",\n    \"order_id\": \"ORD-DEMO-1\"\n  }\n}"
+            },
+            "url": { "raw": "{{base_url}}/api/bot/message/send", "host": ["{{base_url}}"], "path": ["api", "bot", "message", "send"] },
+            "description": "template_name \"order_confirmation\" without username/password already in variables triggers Bot Engine's own fetch-then-retry-then-escalate flow against Engine Room's GET /crm/client/{id}/app-credentials (Onboarding Guide Standard #5). Against the mock Engine Room (default dev setup, no real credentials registered) this will return {ok: true, delivered: false} and spawn a background retry that eventually escalates - expected without a real Engine Room deployment with that client_id's credentials registered."
+          }
+        }
+      ]
+    },
+    {
+      "name": "Health",
+      "item": [
+        {
+          "name": "Health Check",
+          "request": {
+            "auth": { "type": "noauth" },
+            "method": "GET",
+            "header": [],
+            "url": { "raw": "{{base_url}}/api/health", "host": ["{{base_url}}"], "path": ["api", "health"] }
+          }
+        },
+        {
+          "name": "Metrics",
+          "request": {
+            "auth": { "type": "noauth" },
+            "method": "GET",
+            "header": [],
+            "url": { "raw": "{{base_url}}/api/health/metrics", "host": ["{{base_url}}"], "path": ["api", "health", "metrics"] }
+          }
+        }
+      ]
+    },
+    {
+      "name": "Dashboard",
+      "item": [
+        {
+          "name": "Stats",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": { "raw": "{{base_url}}/api/dashboard/stats", "host": ["{{base_url}}"], "path": ["api", "dashboard", "stats"] }
+          }
+        },
+        {
+          "name": "Overview",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{base_url}}/api/dashboard/overview?period=30",
+              "host": ["{{base_url}}"],
+              "path": ["api", "dashboard", "overview"],
+              "query": [{ "key": "period", "value": "30" }]
+            }
+          }
+        },
+        {
+          "name": "Trends",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{base_url}}/api/dashboard/trends?metric=messages&days=30",
+              "host": ["{{base_url}}"],
+              "path": ["api", "dashboard", "trends"],
+              "query": [
+                { "key": "metric", "value": "messages" },
+                { "key": "days", "value": "30" }
+              ]
+            }
+          }
+        },
+        {
+          "name": "Per-Agent Stats",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": { "raw": "{{base_url}}/api/dashboard/agents", "host": ["{{base_url}}"], "path": ["api", "dashboard", "agents"] }
+          }
+        },
+        {
+          "name": "Retrieval Stats",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{base_url}}/api/dashboard/retrieval-stats?days=7",
+              "host": ["{{base_url}}"],
+              "path": ["api", "dashboard", "retrieval-stats"],
+              "query": [{ "key": "days", "value": "7" }]
+            }
+          }
+        },
+        {
+          "name": "Activities",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": { "raw": "{{base_url}}/api/dashboard/activities", "host": ["{{base_url}}"], "path": ["api", "dashboard", "activities"] }
+          }
+        }
+      ]
+    },
+    {
+      "name": "Widget (Public)",
+      "item": [
+        {
+          "name": "Get Widget Config",
+          "request": {
+            "auth": { "type": "noauth" },
+            "method": "GET",
+            "header": [],
+            "url": { "raw": "{{base_url}}/api/widget/config/{{customer_config_id}}", "host": ["{{base_url}}"], "path": ["api", "widget", "config", "{{customer_config_id}}"] }
+          }
+        },
+        {
+          "name": "Get Widget Config (full)",
+          "request": {
+            "auth": { "type": "noauth" },
+            "method": "GET",
+            "header": [],
+            "url": { "raw": "{{base_url}}/api/widget/config/{{customer_config_id}}/full", "host": ["{{base_url}}"], "path": ["api", "widget", "config", "{{customer_config_id}}", "full"] }
+          }
+        },
+        {
+          "name": "Get Widget Showcase Config",
+          "request": {
+            "auth": { "type": "noauth" },
+            "method": "GET",
+            "header": [],
+            "url": { "raw": "{{base_url}}/api/widget/config/{{customer_config_id}}/showcase", "host": ["{{base_url}}"], "path": ["api", "widget", "config", "{{customer_config_id}}", "showcase"] }
+          }
+        },
+        {
+          "name": "List Public Showcases",
+          "request": {
+            "auth": { "type": "noauth" },
+            "method": "GET",
+            "header": [],
+            "url": { "raw": "{{base_url}}/api/widget/showcases", "host": ["{{base_url}}"], "path": ["api", "widget", "showcases"] }
+          }
+        },
+        {
+          "name": "Create Visitor Conversation",
+          "request": {
+            "auth": { "type": "noauth" },
+            "method": "POST",
+            "header": [{ "key": "Content-Type", "value": "application/json" }],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"visitor_id\": \"widget_visitor_1\",\n  \"title\": \"Widget Chat\"\n}"
+            },
+            "url": { "raw": "{{base_url}}/api/widget/conversation", "host": ["{{base_url}}"], "path": ["api", "widget", "conversation"] }
+          }
+        },
+        {
+          "name": "Widget Chat (NEEDS REAL LLM KEY)",
+          "request": {
+            "auth": { "type": "noauth" },
+            "method": "POST",
+            "header": [{ "key": "Content-Type", "value": "application/json" }],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"message\": \"Hello, what products do you sell?\"\n}"
+            },
+            "url": { "raw": "{{base_url}}/api/widget/{{customer_config_id}}/chat", "host": ["{{base_url}}"], "path": ["api", "widget", "{{customer_config_id}}", "chat"] },
+            "description": "Unlike /api/chat/send, this endpoint awaits a real AI reply inside the request. With only the placeholder AI config key from the Agent Configs folder, expect a 500 here - that's the expected/documented behavior without a real LLM key."
+          }
+        },
+        {
+          "name": "Widget Speech Config",
+          "request": {
+            "auth": { "type": "noauth" },
+            "method": "GET",
+            "header": [],
+            "url": { "raw": "{{base_url}}/api/widget/{{customer_config_id}}/speech/config", "host": ["{{base_url}}"], "path": ["api", "widget", "{{customer_config_id}}", "speech", "config"] }
+          }
+        },
+        {
+          "name": "Online Agents",
+          "request": {
+            "auth": { "type": "noauth" },
+            "method": "GET",
+            "header": [],
+            "url": { "raw": "{{base_url}}/api/widget/online-agents", "host": ["{{base_url}}"], "path": ["api", "widget", "online-agents"] }
+          }
+        }
+      ]
+    }
+  ]
+}

@@ -1,0 +1,308 @@
+"""
+Agent API endpoints.
+
+Provides REST API endpoints for managing and executing Google Agent SDK agents.
+"""
+
+import logging
+import uuid
+from typing import Any
+
+from beanie.operators import Or
+from fastapi import APIRouter, Depends, HTTPException, status
+from pydantic import BaseModel, Field
+
+from src.controllers.agents.models import AgentResponse
+from src.middleware.auth_middleware import get_current_tenant_id, require_role
+from src.models_mongo.agent import Agent
+from src.models_mongo.tenant import AccountRole
+from src.services.agents.agent_manager import AgentManager
+
+logger = logging.getLogger(__name__)
+
+# Create router
+agents_knowledge_bases_router = APIRouter()
+
+# Global agent manager instance
+agent_manager = AgentManager()
+
+# Agent-Knowledge Base Management Endpoints
+
+
+class AttachKnowledgeBaseRequest(BaseModel):
+    """Request model for attaching a knowledge base to an agent."""
+
+    knowledge_base_id: str = Field(..., description="ID of the knowledge base")
+    retrieval_config: dict[str, Any] | None = Field(
+        None, description="Retrieval configuration (max_results, min_score, max_context_tokens, etc.)"
+    )
+
+
+@agents_knowledge_bases_router.post("/{agent_id}/knowledge-bases", response_model=AgentResponse)
+async def attach_knowledge_base(
+    agent_id: str,
+    request: AttachKnowledgeBaseRequest,
+    tenant_id: uuid.UUID = Depends(get_current_tenant_id),
+    _: None = Depends(require_role(AccountRole.ADMIN)),
+):
+    """
+    Attach a knowledge base to an agent.
+
+    Args:
+        agent_id: UUID of the agent
+        request: Knowledge base attachment request
+        tenant_id: Tenant ID from JWT token
+
+    Returns:
+        Success confirmation
+    """
+    try:
+        from src.models_mongo.agent_knowledge_base import AgentKnowledgeBase
+        from src.models_mongo.knowledge_base import KnowledgeBase
+
+        # Convert string to UUID
+        try:
+            agent_uuid = uuid.UUID(agent_id)
+        except ValueError:
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Invalid agent ID format")
+
+        # SECURITY: Verify agent exists AND belongs to current tenant (prevents IDOR)
+        agent = await Agent.find_one(Agent.id == str(agent_uuid), Agent.tenant_id == str(tenant_id))
+        if not agent:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=f"Agent with ID '{agent_id}' not found")
+
+        # SECURITY: Verify knowledge base exists AND belongs to current tenant (prevents IDOR)
+        kb = await KnowledgeBase.find_one(
+            KnowledgeBase.id == request.knowledge_base_id, KnowledgeBase.tenant_id == str(tenant_id)
+        )
+        if not kb:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail=f"Knowledge base with ID '{request.knowledge_base_id}' not found",
+            )
+
+        # Check if already attached
+        existing = await AgentKnowledgeBase.find_one(
+            AgentKnowledgeBase.agent_id == str(agent_uuid),
+            AgentKnowledgeBase.knowledge_base_id == request.knowledge_base_id,
+        )
+
+        if existing:
+            # Update existing association
+            existing.retrieval_config = request.retrieval_config or {}
+            existing.is_active = True
+            await existing.save()
+            message = f"Knowledge base '{kb.name}' updated for agent"
+        else:
+            # Create new association
+            agent_kb = AgentKnowledgeBase(
+                agent_id=str(agent_uuid),
+                knowledge_base_id=request.knowledge_base_id,
+                retrieval_config=request.retrieval_config or {},
+                is_active=True,
+            )
+            await agent_kb.insert()
+            message = f"Knowledge base '{kb.name}' attached to agent"
+
+        return AgentResponse(
+            success=True,
+            message=message,
+            data={
+                "agent_id": str(agent_uuid),
+                "knowledge_base_id": request.knowledge_base_id,
+                "knowledge_base_name": kb.name,
+            },
+        )
+
+    except HTTPException:
+        raise
+    except Exception as e:
+        logger.error(f"Failed to attach knowledge base: {e}", exc_info=True)
+        raise HTTPException(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail="Failed to attach knowledge base")
+
+
+@agents_knowledge_bases_router.get("/{agent_id}/knowledge-bases", response_model=AgentResponse)
+async def list_agent_knowledge_bases(
+    agent_id: str,
+    tenant_id: uuid.UUID = Depends(get_current_tenant_id),
+):
+    """
+    List all knowledge bases attached to an agent.
+
+    Args:
+        agent_id: UUID of the agent
+        tenant_id: Tenant ID from JWT token
+
+    Returns:
+        List of attached knowledge bases
+    """
+    try:
+        from src.models_mongo.agent_knowledge_base import AgentKnowledgeBase
+        from src.models_mongo.knowledge_base import KnowledgeBase
+
+        try:
+            agent_uuid = uuid.UUID(agent_id)
+        except ValueError:
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Invalid agent ID format")
+
+        # SECURITY: Single OR query to prevent timing attacks
+        # Checks: (agent belongs to tenant) OR (agent is public)
+        agent = await Agent.find_one(
+            Agent.id == str(agent_uuid), Or(Agent.tenant_id == str(tenant_id), Agent.is_public == True)  # noqa: E712
+        )
+        if not agent:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=f"Agent with ID '{agent_id}' not found")
+
+        # Get all knowledge bases for this agent
+        agent_kbs = await AgentKnowledgeBase.find(AgentKnowledgeBase.agent_id == str(agent_uuid)).to_list()
+        kb_ids = [akb.knowledge_base_id for akb in agent_kbs]
+        kbs_by_id: dict[str, KnowledgeBase] = {}
+        if kb_ids:
+            from beanie.operators import In
+
+            kbs_by_id = {kb.id: kb for kb in await KnowledgeBase.find(In(KnowledgeBase.id, kb_ids)).to_list()}
+
+        kb_list = []
+        for agent_kb in agent_kbs:
+            kb = kbs_by_id.get(agent_kb.knowledge_base_id)
+            if kb is None:
+                continue
+            kb_list.append(
+                {
+                    "id": kb.id,
+                    "name": kb.name,
+                    "description": kb.description,
+                    "vector_db_provider": kb.vector_db_provider,
+                    "total_documents": kb.total_documents,
+                    "total_chunks": kb.total_chunks,
+                    "is_active": agent_kb.is_active,
+                    "retrieval_config": agent_kb.retrieval_config,
+                    "created_at": agent_kb.created_at.isoformat(),
+                    "updated_at": agent_kb.updated_at.isoformat(),
+                }
+            )
+
+        return AgentResponse(
+            success=True, message=f"Found {len(kb_list)} knowledge bases for agent", data={"knowledge_bases": kb_list}
+        )
+
+    except HTTPException:
+        raise
+    except Exception as e:
+        logger.error(f"Failed to list agent knowledge bases: {e}", exc_info=True)
+        raise HTTPException(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail="Failed to list knowledge bases")
+
+
+@agents_knowledge_bases_router.put("/{agent_id}/knowledge-bases/{kb_id}/config", response_model=AgentResponse)
+async def update_retrieval_config(
+    agent_id: str,
+    kb_id: str,
+    config: dict[str, Any],
+    tenant_id: uuid.UUID = Depends(get_current_tenant_id),
+    _: None = Depends(require_role(AccountRole.ADMIN)),
+):
+    """
+    Update retrieval configuration for an agent-KB association.
+
+    Args:
+        agent_id: UUID of the agent
+        kb_id: ID of the knowledge base
+        config: New retrieval configuration
+        tenant_id: Tenant ID from JWT token
+
+    Returns:
+        Success confirmation
+    """
+    try:
+        from src.models_mongo.agent_knowledge_base import AgentKnowledgeBase
+
+        # Convert string to UUID
+        try:
+            agent_uuid = uuid.UUID(agent_id)
+        except ValueError:
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Invalid agent ID format")
+
+        # SECURITY: Verify agent exists AND belongs to current tenant (prevents IDOR)
+        agent = await Agent.find_one(Agent.id == str(agent_uuid), Agent.tenant_id == str(tenant_id))
+        if not agent:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=f"Agent with ID '{agent_id}' not found")
+
+        # Find the association
+        agent_kb = await AgentKnowledgeBase.find_one(
+            AgentKnowledgeBase.agent_id == str(agent_uuid), AgentKnowledgeBase.knowledge_base_id == kb_id
+        )
+
+        if not agent_kb:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND, detail="Knowledge base not attached to this agent"
+            )
+
+        # Update configuration
+        agent_kb.retrieval_config = config
+        await agent_kb.save()
+
+        return AgentResponse(
+            success=True, message="Retrieval configuration updated successfully", data={"retrieval_config": config}
+        )
+
+    except HTTPException:
+        raise
+    except Exception as e:
+        logger.error(f"Failed to update retrieval config: {e}", exc_info=True)
+        raise HTTPException(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail="Failed to update configuration")
+
+
+@agents_knowledge_bases_router.delete("/{agent_id}/knowledge-bases/{kb_id}", response_model=AgentResponse)
+async def detach_knowledge_base(
+    agent_id: str,
+    kb_id: str,
+    tenant_id: uuid.UUID = Depends(get_current_tenant_id),
+    _: None = Depends(require_role(AccountRole.ADMIN)),
+):
+    """
+    Detach a knowledge base from an agent.
+
+    Args:
+        agent_id: UUID of the agent
+        kb_id: ID of the knowledge base
+        tenant_id: Tenant ID from JWT token
+
+    Returns:
+        Deletion confirmation
+    """
+    try:
+        from src.models_mongo.agent_knowledge_base import AgentKnowledgeBase
+        from src.models_mongo.knowledge_base import KnowledgeBase
+
+        # Convert string to UUID
+        try:
+            agent_uuid = uuid.UUID(agent_id)
+        except ValueError:
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Invalid agent ID format")
+
+        # SECURITY: Verify agent exists AND belongs to current tenant (prevents IDOR)
+        agent = await Agent.find_one(Agent.id == str(agent_uuid), Agent.tenant_id == str(tenant_id))
+        if not agent:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=f"Agent with ID '{agent_id}' not found")
+
+        # Find and delete the association
+        agent_kb = await AgentKnowledgeBase.find_one(
+            AgentKnowledgeBase.agent_id == str(agent_uuid), AgentKnowledgeBase.knowledge_base_id == kb_id
+        )
+
+        if not agent_kb:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND, detail="Knowledge base not attached to this agent"
+            )
+
+        kb = await KnowledgeBase.get(agent_kb.knowledge_base_id)
+        kb_name = kb.name if kb else str(kb_id)
+        await agent_kb.delete()
+
+        return AgentResponse(success=True, message=f"Knowledge base '{kb_name}' detached from agent")
+
+    except HTTPException:
+        raise
+    except Exception as e:
+        logger.error(f"Failed to detach knowledge base: {e}", exc_info=True)
+        raise HTTPException(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail="Failed to detach knowledge base")

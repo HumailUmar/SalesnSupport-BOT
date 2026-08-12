@@ -1,0 +1,274 @@
+"""Knowledge base API router."""
+
+from fastapi import (
+    APIRouter,
+    Depends,
+    Form,
+    HTTPException,
+    UploadFile,
+    status,
+)
+
+from app.middleware.auth import require_permission, Permission
+from app.mongo.documents.user import User
+from app.schemas.knowledge import (
+    DocumentCreate,
+    DocumentListItem,
+    DocumentResponse,
+    KnowledgeBaseCreate,
+    KnowledgeBaseResponse,
+    KnowledgeBaseUpdate,
+    ReindexRequest,
+    ReindexResponse,
+    SearchRequest,
+    SearchResponse,
+)
+from app.schemas.embedding_model import EmbeddingModelResponse, EmbeddingModelUploadResponse
+from app.services.embedding_model_service import EmbeddingModelService
+from app.services.knowledge_service import KnowledgeService
+
+router = APIRouter()
+
+
+@router.get("/embedding-models", response_model=list[EmbeddingModelResponse])
+async def list_embedding_models(
+    admin: User = Depends(require_permission(Permission.KNOWLEDGE_WRITE)),
+):
+    """List uploaded local embedding models."""
+    service = EmbeddingModelService()
+    return await service.list_models(user_id=admin.id)
+
+
+@router.post(
+    "/embedding-models/upload",
+    response_model=EmbeddingModelUploadResponse,
+    status_code=status.HTTP_201_CREATED,
+)
+async def upload_embedding_model(
+    file: UploadFile,
+    name: str | None = Form(None),
+    admin: User = Depends(require_permission(Permission.KNOWLEDGE_WRITE)),
+):
+    """Upload a .zip HuggingFace / sentence-transformers model for local embedding."""
+    service = EmbeddingModelService()
+    model = await service.upload_model(user_id=admin.id, file=file, name=name)
+    return EmbeddingModelUploadResponse(
+        model=model,
+        message="模型已上传并校验通过" if model.status == "ready" else "模型处理失败",
+    )
+
+
+@router.delete("/embedding-models/{model_id}", status_code=status.HTTP_204_NO_CONTENT)
+async def delete_embedding_model(
+    model_id: str,
+    admin: User = Depends(require_permission(Permission.KNOWLEDGE_WRITE)),
+):
+    service = EmbeddingModelService()
+    deleted = await service.delete_model(model_id=model_id, user_id=admin.id)
+    if not deleted:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Embedding model not found",
+        )
+    return None
+
+
+@router.post("/bases", response_model=KnowledgeBaseResponse, status_code=status.HTTP_201_CREATED)
+async def create_knowledge_base(
+    request: KnowledgeBaseCreate,
+    admin: User = Depends(require_permission(Permission.KNOWLEDGE_WRITE)),
+):
+    """Create a new knowledge base."""
+    service = KnowledgeService()
+    return await service.create_knowledge_base(
+        user_id=admin.id, data=request
+    )
+
+
+@router.get("/bases", response_model=list[KnowledgeBaseResponse])
+async def list_knowledge_bases(
+    admin: User = Depends(require_permission(Permission.KNOWLEDGE_WRITE)),
+):
+    """List all knowledge bases for current user."""
+    service = KnowledgeService()
+    return await service.list_knowledge_bases(user_id=admin.id)
+
+
+@router.get("/bases/{kb_id}", response_model=KnowledgeBaseResponse)
+async def get_knowledge_base(
+    kb_id: str,
+    admin: User = Depends(require_permission(Permission.KNOWLEDGE_WRITE)),
+):
+    """Get a specific knowledge base."""
+    service = KnowledgeService()
+    kb = await service.get_knowledge_base(
+        kb_id=kb_id, user_id=admin.id
+    )
+    if kb is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Knowledge base not found",
+        )
+    return kb
+
+
+@router.patch("/bases/{kb_id}", response_model=KnowledgeBaseResponse)
+async def update_knowledge_base(
+    kb_id: str,
+    request: KnowledgeBaseUpdate,
+    admin: User = Depends(require_permission(Permission.KNOWLEDGE_WRITE)),
+):
+    """Update knowledge base settings including RAG configuration."""
+    service = KnowledgeService()
+    kb = await service.update_knowledge_base(
+        kb_id=kb_id, user_id=admin.id, data=request
+    )
+    if kb is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Knowledge base not found",
+        )
+    return kb
+
+
+@router.post("/bases/{kb_id}/reindex", response_model=ReindexResponse)
+async def reindex_knowledge_base(
+    kb_id: str,
+    request: ReindexRequest | None = None,
+    admin: User = Depends(require_permission(Permission.KNOWLEDGE_WRITE)),
+):
+    """Re-embed all documents after embedding or chunk settings change."""
+    service = KnowledgeService()
+    try:
+        return await service.reindex_knowledge_base(
+            kb_id=kb_id,
+            user_id=admin.id,
+            options=request or ReindexRequest(),
+        )
+    except HTTPException:
+        raise
+    except Exception as e:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"Reindex failed: {e}",
+        )
+
+
+@router.delete("/bases/{kb_id}", status_code=status.HTTP_204_NO_CONTENT)
+async def delete_knowledge_base(
+    kb_id: str,
+    admin: User = Depends(require_permission(Permission.KNOWLEDGE_WRITE)),
+):
+    """Delete a knowledge base."""
+    service = KnowledgeService()
+    success = await service.delete_knowledge_base(
+        kb_id=kb_id, user_id=admin.id
+    )
+    if not success:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Knowledge base not found",
+        )
+    return None
+
+
+@router.get("/bases/{kb_id}/documents", response_model=list[DocumentListItem])
+async def list_documents(
+    kb_id: str,
+    admin: User = Depends(require_permission(Permission.KNOWLEDGE_WRITE)),
+):
+    """List all documents in a knowledge base."""
+    service = KnowledgeService()
+    return await service.list_documents(
+        kb_id=kb_id, user_id=admin.id
+    )
+
+
+@router.post("/bases/{kb_id}/documents", response_model=DocumentResponse, status_code=status.HTTP_201_CREATED)
+async def create_document(
+    kb_id: str,
+    request: DocumentCreate,
+    admin: User = Depends(require_permission(Permission.KNOWLEDGE_WRITE)),
+):
+    """Add a document to a knowledge base and index it."""
+    service = KnowledgeService()
+    return await service.create_document(
+        kb_id=kb_id, user_id=admin.id, data=request
+    )
+
+
+@router.delete("/documents/{doc_id}", status_code=status.HTTP_204_NO_CONTENT)
+async def delete_document(
+    doc_id: str,
+    admin: User = Depends(require_permission(Permission.KNOWLEDGE_WRITE)),
+):
+    """Delete a document."""
+    service = KnowledgeService()
+    success = await service.delete_document(
+        doc_id=doc_id, user_id=admin.id
+    )
+    if not success:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Document not found",
+        )
+    return None
+
+
+@router.post("/search", response_model=SearchResponse)
+async def search_documents(
+    request: SearchRequest,
+    admin: User = Depends(require_permission(Permission.KNOWLEDGE_WRITE)),
+):
+    """Search documents using semantic search."""
+    service = KnowledgeService()
+    return await service.search(
+        query=request.query,
+        user_id=admin.id,
+        knowledge_base_id=request.knowledge_base_id,
+        top_k=request.top_k,
+    )
+
+
+@router.post("/bases/{kb_id}/import-file", response_model=DocumentListItem)
+async def import_file(
+    kb_id: str,
+    file: UploadFile,
+    admin: User = Depends(require_permission(Permission.KNOWLEDGE_WRITE)),
+):
+    """Import a file into a knowledge base."""
+    service = KnowledgeService()
+    try:
+        doc = await service.import_file(
+            kb_id=kb_id,
+            user_id=admin.id,
+            file=file,
+        )
+        return doc
+    except Exception as e:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"Import failed: {e}",
+        )
+
+
+@router.post("/bases/{kb_id}/import-url")
+async def import_url(
+    kb_id: str,
+    url: str,
+    admin: User = Depends(require_permission(Permission.KNOWLEDGE_WRITE)),
+):
+    """Import content from a URL into a knowledge base."""
+    service = KnowledgeService()
+    try:
+        doc = await service.import_url(
+            kb_id=kb_id,
+            user_id=admin.id,
+            url=url,
+        )
+        return doc
+    except Exception as e:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"URL import failed: {e}",
+        )

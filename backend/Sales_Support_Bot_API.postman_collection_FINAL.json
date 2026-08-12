@@ -1,0 +1,612 @@
+{
+  "info": {
+    "name": "Sales & Support Bot API - Engine Room",
+    "description": "Complete API collection for the Sales & Support Bot Engine Room. Run 'docker exec sales-bot-api python /app/seed_test_data.py' to generate a token, then paste it in the 'auth_token' variable.",
+    "schema": "https://schema.getpostman.com/json/collection/v2.1.0/collection.json"
+  },
+  "auth": {
+    "type": "bearer",
+    "bearer": [
+      {
+        "key": "token",
+        "value": "{{auth_token}}",
+        "type": "string"
+      }
+    ]
+  },
+  "variable": [
+    {
+      "key": "baseUrl",
+      "value": "http://localhost:8000",
+      "type": "string"
+    },
+    {
+      "key": "auth_token",
+      "value": "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIwNmEyYjIzYy02NDI1LTRiMGYtOWFhYy0zMTNjYTQ3OTVhNzYiLCJpYXQiOjE3ODM1OTU2MjQsImV4cCI6MTc4MzU5NjUyNCwidHlwZSI6ImFjY2VzcyIsImlzcyI6InN5bmtvcmEtYXBpIiwiYXVkIjoic3lub2tvcmEtYXBwIiwidmVyIjowLCJ0ZW5hbnRfaWQiOiIyMTgyZGJkYy0wOTY5LTRmMjItOGVkMy02Yjg0MDY4NDVhMmMiLCJyb2xlIjoiT1dORVIifQ.CZCLIUOD1g22-1Fsx1CtC5FDjvvl69HGu3_rin1-3oI",
+      "type": "string"
+    },
+    {
+      "key": "tenant_id",
+      "value": "2182dbdc-0969-4f22-8ed3-6b8406845a2c",
+      "type": "string"
+    },
+    {
+      "key": "conversation_id",
+      "value": "",
+      "type": "string"
+    },
+    {
+      "key": "payment_id",
+      "value": "",
+      "type": "string"
+    },
+    {
+      "key": "plan_id",
+      "value": "",
+      "type": "string"
+    }
+  ],
+  "item": [
+    {
+      "name": "0. Setup",
+      "item": [
+        {
+          "name": "README - How to Use",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{baseUrl}}/health",
+              "host": ["{{baseUrl}}"],
+              "path": ["health"]
+            },
+            "description": "## How to Use This Collection:\n\n1. **Generate Token**: Run this command:\n   ```\n   docker exec sales-bot-api python /app/seed_test_data.py\n   ```\n\n2. **Copy Credentials**: From the output, copy:\n   - JWT Token (long string starting with 'eyJ...')\n   - Tenant ID (UUID format)\n\n3. **Paste Into Variables**:\n   - Click 'Variables' tab at the top\n   - Paste token into 'auth_token' value\n   - Paste tenant ID into 'tenant_id' value\n   - Click 'Save'\n\n4. **Test**: Run 'Health Check' - should return 200 OK\n\n5. **Run Requests**: All requests now have authentication!"
+          }
+        }
+      ]
+    },
+    {
+      "name": "1. Health & Status",
+      "item": [
+        {
+          "name": "Health Check (No Auth)",
+          "request": {
+            "auth": {
+              "type": "noauth"
+            },
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{baseUrl}}/health",
+              "host": ["{{baseUrl}}"],
+              "path": ["health"]
+            },
+            "description": "Basic health check - no authentication required"
+          }
+        },
+        {
+          "name": "Engine Room Health",
+          "request": {
+            "auth": {
+              "type": "noauth"
+            },
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{baseUrl}}/api/v1/engine-room/health",
+              "host": ["{{baseUrl}}"],
+              "path": ["api", "v1", "engine-room", "health"]
+            },
+            "description": "Complete Engine Room health check - shows all components"
+          }
+        },
+        {
+          "name": "Pricing Health",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{baseUrl}}/api/v1/engine-room/pricing/health",
+              "host": ["{{baseUrl}}"],
+              "path": ["api", "v1", "engine-room", "pricing", "health"]
+            },
+            "description": "Pricing service health check"
+          }
+        }
+      ]
+    },
+    {
+      "name": "2. Pricing",
+      "item": [
+        {
+          "name": "Calculate Single Task Price",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"tenant_id\": \"{{tenant_id}}\",\n  \"client_region\": \"UAE\",\n  \"university\": \"University of Leicester\",\n  \"degree\": \"BSc\",\n  \"task_name\": \"Business Management Assignment\",\n  \"is_recurring\": false\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/api/v1/engine-room/pricing/calculate",
+              "host": ["{{baseUrl}}"],
+              "path": ["api", "v1", "engine-room", "pricing", "calculate"]
+            },
+            "description": "Calculate pricing for a single task. Returns opening price, break-even, and all negotiation stages."
+          }
+        },
+        {
+          "name": "Calculate Bundle Price",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"tenant_id\": \"{{tenant_id}}\",\n  \"client_region\": \"International\",\n  \"university\": \"University of Leicester\",\n  \"degree\": \"BSc\",\n  \"task_names\": [\"Chapter 1\", \"Chapter 2\", \"Chapter 3\"]\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/api/v1/engine-room/pricing/bundle",
+              "host": ["{{baseUrl}}"],
+              "path": ["api", "v1", "engine-room", "pricing", "bundle"]
+            },
+            "description": "Calculate pricing for multiple tasks (module/bundle pricing)"
+          }
+        }
+      ]
+    },
+    {
+      "name": "3. Negotiation",
+      "item": [
+        {
+          "name": "Start Negotiation",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "exec": [
+                  "var jsonData = pm.response.json();",
+                  "pm.collectionVariables.set(\"conversation_id\", jsonData.conversation_id);"
+                ],
+                "type": "text/javascript"
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"tenant_id\": \"{{tenant_id}}\",\n  \"conversation_id\": \"conv-test-{{$randomUUID}}\",\n  \"client_id\": \"client-001\",\n  \"client_region\": \"UAE\",\n  \"task_name\": \"Business Management Assignment\",\n  \"university\": \"University of Leicester\",\n  \"degree\": \"BSc\",\n  \"is_urgent\": false,\n  \"is_recurring_client\": false,\n  \"is_module_pricing\": false\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/api/v1/engine-room/negotiation/start",
+              "host": ["{{baseUrl}}"],
+              "path": ["api", "v1", "engine-room", "negotiation", "start"]
+            },
+            "description": "Start a new 13-stage negotiation. Saves conversation_id for next requests."
+          }
+        },
+        {
+          "name": "Advance Negotiation",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"conversation_id\": \"{{conversation_id}}\"\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/api/v1/engine-room/negotiation/advance",
+              "host": ["{{baseUrl}}"],
+              "path": ["api", "v1", "engine-room", "negotiation", "advance"]
+            },
+            "description": "Advance negotiation to next stage (one stage per objection)"
+          }
+        },
+        {
+          "name": "Get Negotiation Status",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{baseUrl}}/api/v1/engine-room/negotiation/status/{{conversation_id}}",
+              "host": ["{{baseUrl}}"],
+              "path": ["api", "v1", "engine-room", "negotiation", "status", "{{conversation_id}}"]
+            },
+            "description": "Get current negotiation state"
+          }
+        },
+        {
+          "name": "Reset Negotiation",
+          "request": {
+            "method": "POST",
+            "header": [],
+            "url": {
+              "raw": "{{baseUrl}}/api/v1/engine-room/negotiation/reset/{{conversation_id}}",
+              "host": ["{{baseUrl}}"],
+              "path": ["api", "v1", "engine-room", "negotiation", "reset", "{{conversation_id}}"]
+            },
+            "description": "Reset negotiation to stage 1"
+          }
+        }
+      ]
+    },
+    {
+      "name": "4. Payment",
+      "item": [
+        {
+          "name": "Create Payment Link",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "exec": [
+                  "if (pm.response.code === 201) {",
+                  "  var jsonData = pm.response.json();",
+                  "  pm.collectionVariables.set(\"payment_id\", jsonData.payment_id);",
+                  "}"
+                ],
+                "type": "text/javascript"
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"tenant_id\": \"{{tenant_id}}\",\n  \"conversation_id\": \"{{conversation_id}}\",\n  \"client_id\": \"client-001\",\n  \"client_name\": \"Demo Client\",\n  \"client_email\": \"demo@example.com\",\n  \"client_phone\": \"+971501234567\",\n  \"provider\": \"stripe\",\n  \"amount\": 1090.00,\n  \"currency\": \"AED\",\n  \"description\": \"Test Payment\"\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/api/v1/engine-room/payments/create-link",
+              "host": ["{{baseUrl}}"],
+              "path": ["api", "v1", "engine-room", "payments", "create-link"]
+            },
+            "description": "Generate payment link via Stripe or Meezan Bank. **Requires API keys in .env file**"
+          }
+        },
+        {
+          "name": "Get Payment Status",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{baseUrl}}/api/v1/engine-room/payments/status/{{payment_id}}",
+              "host": ["{{baseUrl}}"],
+              "path": ["api", "v1", "engine-room", "payments", "status", "{{payment_id}}"]
+            },
+            "description": "Check payment status"
+          }
+        },
+        {
+          "name": "Refresh Payment Status",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"payment_id\": \"{{payment_id}}\"\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/api/v1/engine-room/payments/refresh/{{payment_id}}",
+              "host": ["{{baseUrl}}"],
+              "path": ["api", "v1", "engine-room", "payments", "refresh", "{{payment_id}}"]
+            },
+            "description": "Refresh payment status from provider"
+          }
+        }
+      ]
+    },
+    {
+      "name": "5. Instalment",
+      "item": [
+        {
+          "name": "Calculate Instalment Schedule",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"tenant_id\": \"{{tenant_id}}\",\n  \"order_type\": \"dba_thesis\",\n  \"plan_type\": \"monthly\",\n  \"total_amount\": 15000.0,\n  \"order_deadline\": \"2025-12-31\",\n  \"sale_date\": \"2025-01-10\"\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/api/v1/engine-room/instalments/calculate",
+              "host": ["{{baseUrl}}"],
+              "path": ["api", "v1", "engine-room", "instalments", "calculate"]
+            },
+            "description": "Preview instalment schedule without creating it"
+          }
+        },
+        {
+          "name": "Create Instalment Plan (DBA Monthly)",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "exec": [
+                  "if (pm.response.code === 201) {",
+                  "  var jsonData = pm.response.json();",
+                  "  pm.collectionVariables.set(\"plan_id\", jsonData.plan_id);",
+                  "}"
+                ],
+                "type": "text/javascript"
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"tenant_id\": \"{{tenant_id}}\",\n  \"conversation_id\": \"{{conversation_id}}\",\n  \"client_id\": \"client-001\",\n  \"order_id\": \"order-{{$randomUUID}}\",\n  \"order_type\": \"dba_thesis\",\n  \"plan_type\": \"monthly\",\n  \"total_amount\": 15000.0,\n  \"order_deadline\": \"2025-12-31\",\n  \"sale_date\": \"2025-01-10\"\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/api/v1/engine-room/instalments/create",
+              "host": ["{{baseUrl}}"],
+              "path": ["api", "v1", "engine-room", "instalments", "create"]
+            },
+            "description": "Create DBA monthly instalment plan (up to 5 instalments)"
+          }
+        },
+        {
+          "name": "Create Instalment Plan (MBA Monthly)",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"tenant_id\": \"{{tenant_id}}\",\n  \"conversation_id\": \"conv-test-{{$randomUUID}}\",\n  \"client_id\": \"client-002\",\n  \"order_id\": \"order-{{$randomUUID}}\",\n  \"order_type\": \"mba_dissertation\",\n  \"plan_type\": \"monthly\",\n  \"total_amount\": 6000.0,\n  \"order_deadline\": \"2025-08-31\",\n  \"sale_date\": \"2025-01-10\"\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/api/v1/engine-room/instalments/create",
+              "host": ["{{baseUrl}}"],
+              "path": ["api", "v1", "engine-room", "instalments", "create"]
+            },
+            "description": "Create MBA monthly instalment plan (up to 3 instalments)"
+          }
+        },
+        {
+          "name": "Get Instalment Plan",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{baseUrl}}/api/v1/engine-room/instalments/{{plan_id}}",
+              "host": ["{{baseUrl}}"],
+              "path": ["api", "v1", "engine-room", "instalments", "{{plan_id}}"]
+            },
+            "description": "Get instalment plan details"
+          }
+        },
+        {
+          "name": "Get Instalment Schedule",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{baseUrl}}/api/v1/engine-room/instalments/{{plan_id}}/schedule",
+              "host": ["{{baseUrl}}"],
+              "path": ["api", "v1", "engine-room", "instalments", "{{plan_id}}", "schedule"]
+            },
+            "description": "Get instalment payment schedule"
+          }
+        },
+        {
+          "name": "Update Instalment Status",
+          "request": {
+            "method": "PUT",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"tenant_id\": \"{{tenant_id}}\",\n  \"schedule_id\": \"schedule-id-here\",\n  \"status\": \"paid\",\n  \"payment_date\": \"2025-01-10\"\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/api/v1/engine-room/instalments/update-status",
+              "host": ["{{baseUrl}}"],
+              "path": ["api", "v1", "engine-room", "instalments", "update-status"]
+            },
+            "description": "Update instalment payment status"
+          }
+        }
+      ]
+    },
+    {
+      "name": "6. Automation",
+      "item": [
+        {
+          "name": "Trigger Automation Sequence",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"tenant_id\": \"{{tenant_id}}\",\n  \"trigger_event\": \"post_quote_silence\",\n  \"conversation_id\": \"{{conversation_id}}\",\n  \"client_id\": \"client-001\",\n  \"is_recurring_client\": false,\n  \"context_data\": {\n    \"client_name\": \"Demo Client\",\n    \"amount\": \"1200\"\n  }\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/api/v1/engine-room/automation/trigger",
+              "host": ["{{baseUrl}}"],
+              "path": ["api", "v1", "engine-room", "automation", "trigger"]
+            },
+            "description": "Start automated follow-up sequence. Trigger events: post_quote_silence, payment_link_sent_standard, payment_link_sent_urgent, missed_instalment"
+          }
+        },
+        {
+          "name": "Stop Automation",
+          "request": {
+            "method": "POST",
+            "header": [],
+            "url": {
+              "raw": "{{baseUrl}}/api/v1/engine-room/automation/stop/{{conversation_id}}",
+              "host": ["{{baseUrl}}"],
+              "path": ["api", "v1", "engine-room", "automation", "stop", "{{conversation_id}}"]
+            },
+            "description": "Stop automation when client responds"
+          }
+        },
+        {
+          "name": "Get Automation Status",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{baseUrl}}/api/v1/engine-room/automation/status/{{conversation_id}}",
+              "host": ["{{baseUrl}}"],
+              "path": ["api", "v1", "engine-room", "automation", "status", "{{conversation_id}}"]
+            },
+            "description": "Get automation execution status"
+          }
+        },
+        {
+          "name": "Create Automation Sequence",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"tenant_id\": \"{{tenant_id}}\",\n  \"name\": \"Post Quote Follow-up\",\n  \"trigger_event\": \"post_quote_silence\",\n  \"client_type\": \"new\",\n  \"is_active\": true,\n  \"steps\": [\n    {\n      \"step_number\": 1,\n      \"delay_hours\": 24,\n      \"message_template\": \"Hi! Just checking if you had a chance to review our quote?\",\n      \"action_type\": \"send_message\"\n    },\n    {\n      \"step_number\": 2,\n      \"delay_hours\": 48,\n      \"message_template\": \"We're here to help! Any questions about the quote?\",\n      \"action_type\": \"send_message\"\n    }\n  ]\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/api/v1/engine-room/automation/sequences",
+              "host": ["{{baseUrl}}"],
+              "path": ["api", "v1", "engine-room", "automation", "sequences"]
+            },
+            "description": "Create new automation sequence template"
+          }
+        },
+        {
+          "name": "List Automation Sequences",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{baseUrl}}/api/v1/engine-room/automation/sequences",
+              "host": ["{{baseUrl}}"],
+              "path": ["api", "v1", "engine-room", "automation", "sequences"]
+            },
+            "description": "List all automation sequence templates"
+          }
+        }
+      ]
+    },
+    {
+      "name": "7. Webhooks (No Auth)",
+      "item": [
+        {
+          "name": "Test Stripe Webhook",
+          "request": {
+            "auth": {
+              "type": "noauth"
+            },
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              },
+              {
+                "key": "Stripe-Signature",
+                "value": "test_signature",
+                "description": "Stripe webhook signature (will be invalid for testing)"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/api/v1/engine-room/webhooks/stripe",
+              "host": ["{{baseUrl}}"],
+              "path": ["api", "v1", "engine-room", "webhooks", "stripe"]
+            },
+            "description": "Test Stripe webhook endpoint - expects 'Invalid signature' error"
+          }
+        },
+        {
+          "name": "Test Meezan Webhook",
+          "request": {
+            "auth": {
+              "type": "noauth"
+            },
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/api/v1/engine-room/webhooks/meezan",
+              "host": ["{{baseUrl}}"],
+              "path": ["api", "v1", "engine-room", "webhooks", "meezan"]
+            },
+            "description": "Test Meezan webhook endpoint - expects 'Missing required fields' error"
+          }
+        }
+      ]
+    }
+  ]
+}

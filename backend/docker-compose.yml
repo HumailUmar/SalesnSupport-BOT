@@ -1,0 +1,145 @@
+version: '3.8'
+
+services:
+  # Redis Cache & Message Broker
+  redis:
+    image: redis:7-alpine
+    container_name: sales-bot-redis
+    command: redis-server --appendonly yes --maxmemory 256mb --maxmemory-policy allkeys-lru
+    ports:
+      - "6379:6379"
+    volumes:
+      - redis_data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+    networks:
+      - backend-network
+
+  # FastAPI Application
+  api:
+    build:
+      context: .
+      target: development
+    container_name: sales-bot-api
+    ports:
+      - "8000:8000"
+    environment:
+      - APP_ENV=development
+      - APP_DEBUG=true
+      - API_PORT=8000
+      # MongoDB Atlas connection (external service - no local container)
+      - MONGODB_URI=${MONGODB_URI}
+      - MONGODB_DATABASE=${MONGODB_DATABASE:-sales_bot}
+      # Redis (local container)
+      - REDIS_URL=redis://redis:6379/0
+      - CELERY_BROKER_URL=redis://redis:6379/1
+      - CELERY_RESULT_BACKEND=redis://redis:6379/2
+      # Secrets
+      - SECRET_KEY=dev-secret-key-change-in-production-123456789
+      - JWT_SECRET_KEY=dev-jwt-secret-key-change-in-production-123456789
+      - ENCRYPTION_KEY=wed2aLDpQhT3OWun1yC7Zvjts4Yeq9t9vPVxEH2EB_M=
+      - CORS_ORIGINS=http://localhost:3000,http://localhost:3001
+      - RATE_LIMIT_ENABLED=true
+      - SQLALCHEMY_ECHO=false
+    volumes:
+      - .:/app
+      - /app/__pycache__
+      - /app/src/__pycache__
+    depends_on:
+      redis:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8000/health"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 40s
+    networks:
+      - backend-network
+    command: >
+      sh -c "
+        echo 'Waiting for Redis...' &&
+        sleep 3 &&
+        echo 'Starting FastAPI server with MongoDB Atlas...' &&
+        echo 'MongoDB Atlas will be initialized automatically on startup' &&
+        uvicorn app:app --host 0.0.0.0 --port 8000 --reload
+      "
+
+  # Celery Worker
+  celery-worker:
+    build:
+      context: .
+      target: base
+    container_name: sales-bot-celery-worker
+    environment:
+      - APP_ENV=development
+      # MongoDB Atlas connection (external service)
+      - MONGODB_URI=${MONGODB_URI}
+      - MONGODB_DATABASE=${MONGODB_DATABASE:-sales_bot}
+      # Redis (local container)
+      - REDIS_URL=redis://redis:6379/0
+      - CELERY_BROKER_URL=redis://redis:6379/1
+      - CELERY_RESULT_BACKEND=redis://redis:6379/2
+      # Secrets
+      - SECRET_KEY=dev-secret-key-change-in-production-123456789
+      - JWT_SECRET_KEY=dev-jwt-secret-key-change-in-production-123456789
+      - ENCRYPTION_KEY=wed2aLDpQhT3OWun1yC7Zvjts4Yeq9t9vPVxEH2EB_M=
+    volumes:
+      - .:/app
+    depends_on:
+      redis:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "celery -A celery_app inspect ping --timeout 10 || exit 1"]
+      interval: 30s
+      timeout: 15s
+      retries: 3
+      start_period: 30s
+    networks:
+      - backend-network
+    command: celery -A celery_app worker --loglevel=info --pool=solo
+
+  # Celery Beat Scheduler
+  celery-beat:
+    build:
+      context: .
+      target: base
+    container_name: sales-bot-celery-beat
+    environment:
+      - APP_ENV=development
+      # MongoDB Atlas connection (external service)
+      - MONGODB_URI=${MONGODB_URI}
+      - MONGODB_DATABASE=${MONGODB_DATABASE:-sales_bot}
+      # Redis (local container)
+      - REDIS_URL=redis://redis:6379/0
+      - CELERY_BROKER_URL=redis://redis:6379/1
+      - CELERY_RESULT_BACKEND=redis://redis:6379/2
+      # Secrets
+      - SECRET_KEY=dev-secret-key-change-in-production-123456789
+      - JWT_SECRET_KEY=dev-jwt-secret-key-change-in-production-123456789
+      - ENCRYPTION_KEY=wed2aLDpQhT3OWun1yC7Zvjts4Yeq9t9vPVxEH2EB_M=
+    volumes:
+      - .:/app
+    depends_on:
+      redis:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "test -f /tmp/celerybeat.pid && kill -0 $(cat /tmp/celerybeat.pid) || exit 1"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 15s
+    networks:
+      - backend-network
+    command: celery -A celery_app beat --loglevel=info --pidfile=/tmp/celerybeat.pid -s /tmp/celerybeat-schedule
+
+networks:
+  backend-network:
+    driver: bridge
+
+volumes:
+  redis_data:
+    driver: local
